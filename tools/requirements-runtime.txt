@@ -1,0 +1,6 @@
+# Rotoist runtime helper environment (tools\refenv, Python 3.12)
+# Installed by install.cmd. Needed by the analysis helper (engine\rotoist_analysis.py) and the probe scorer.
+# CUDA / cuDNN DLLs come from Nuke 17.1 (Nuke 17.1 ships cudart64_12 + cudnn*64_9).
+numpy>=1.26
+pillow>=10.0
+onnxruntime-gpu>=1.20

@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""M5 selector backend tests (no Nuke / no Qt): SelectionSession with the persistent analysis helper.
+
+Run: tools\\refenv\\Scripts\\python.exe scripts\\m5\\test_selector_backend.py
+"""
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "nuke"))
+import rotoist_plan
+import rotoist_selector as RS
+
+M5 = ROOT / "cache" / "Rotoist" / "m5"
+OUT = M5 / "test_backend"
+LOG = M5 / "test_selector_backend.log"
+RES = M5 / "test_selector_backend.result.txt"
+PLATE = ROOT / "cache" / "Rotoist" / "m2" / "inputs" / "plate_2k_png" / "plate.000000.png"
+PLATE1 = ROOT / "cache" / "Rotoist" / "m2" / "inputs" / "plate_2k_png" / "plate.000001.png"
+BUS = ROOT / "cache" / "Rotoist" / "m1" / "text_test" / "bus_move" / "bus.000000.png"
+checks, lines = [], []
+
+
+def log(s):
+    lines.append(str(s))
+    LOG.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def check(name, ok, detail=""):
+    checks.append((name, bool(ok), detail))
+    log(("  [PASS] " if ok else "  [FAIL] ") + name + (" - " + detail if detail else ""))
+
+
+def make_session(cache, image, existing=None, first=0, last=1, render_cb=None):
+    return RS.SelectionSession(
+        cache=str(cache), analysis_dir=str(Path(cache) / "analysis"), image_path=str(image),
+        models_dir=str(ROOT / "models"), python_exe=sys.executable, helper_script=str(ROOT / "engine" / "rotoist_analysis.py"),
+        ref_frame=first, first=first, last=last, frame_count=max(1, last - first + 1), ck_available=True,
+        existing_selection=existing, log_path=str(Path(cache) / "logs" / "analysis_stderr.log"),
+        nuke_dir=r"C:/Program Files/Nuke17.1v2", render_reference=render_cb)
+
+
+def main():
+    if OUT.exists():
+        shutil.rmtree(OUT, ignore_errors=True)
+    OUT.mkdir(parents=True, exist_ok=True)
+    s = make_session(OUT / "plate", PLATE)
+    try:
+        init = s.start()
+        gs0 = init.get("green_screen") or {}
+        check("B1 session start: plate green-screen detected (green, detected/confidence fields) + CUDA + classifier",
+              gs0.get("green_screen") is True and gs0.get("detected") is True and gs0.get("key") == "green"
+              and gs0.get("confidence", 0) > 0.5 and gs0.get("fraction", 0) > 0.9
+              and "CUDAExecutionProvider" in (init.get("providers") or []) and init.get("classifier") is True,
+              "providers=%s green=%s" % (init.get("providers"), gs0))
+        o = s.segment_box(0.35, 0.3, 0.65, 0.8)
+        s.update_object(o["id"], label="ball", category="ball")
+        s.set_outputs(combined=True, separate=True)
+        pl, sel = s.build_plan("Draft")
+        check("B2 box segment + library override + Draft plan", o["id"] == 1 and s.get_object(1)["label"] == "ball"
+              and s.get_object(1)["category"] == "ball" and o["detected_category"] != "ball"
+              and pl["ok"] and pl["objects"][0]["label"] == "ball" and pl["objects"][0]["pipeline"]["refiner"] == "vitmatte",
+              "%s / %s" % (o["label"], o["category"]))
+        saved = s.save(plan=pl, quality_label="Draft")
+        sel_json = json.load(open(OUT / "plate" / "analysis" / "selection" / "selection.json", encoding="utf-8"))
+        check("B3 save(): mask copied + selection.json written, outputs both",
+              os.path.isfile(OUT / "plate" / "analysis" / "selection" / "obj01_ball.png") and sel_json["outputs"] == {"combined": True, "separate": True}
+              and sel_json["reference_frame"] == 0 and sel_json["objects"][0]["mask_rel"] == "analysis/selection/obj01_ball.png")
+        # green-screen mode toggles outputs and planner choice
+        s.set_green_screen(True)
+        pl_g, sel_g = s.build_plan("Standard")
+        check("B4 green-screen mode -> combined only + CorridorKey no-hint", s.combined and not s.separate and pl_g["ok"]
+              and pl_g["green_screen"] and pl_g["objects"][0]["pipeline"]["prompt"] == "none" and pl_g["objects"][0]["pipeline"]["refiner"] == "corridorkey",
+              pl_g["objects"][0]["pipeline_label"])
+        s.set_green_screen(False)
+        s.set_outputs(combined=True, separate=True)
+        # existing selection reload in a fresh session
+        s2 = make_session(OUT / "plate", PLATE, existing=saved)
+        check("B5 existing selection loaded into new session (object, outputs, ref frame)", len(s2.objects) == 1 and s2.objects[0]["label"] == "ball"
+              and s2.objects[0]["category"] == "ball" and s2.combined and s2.separate and s2.ref_frame == 0,
+              "objects=%s" % [(x["id"], x["label"], x["category"]) for x in s2.objects])
+        # reference frame change clears objects + updates ref frame (callback returns frame 1 PNG)
+        res = s2.change_reference_frame(1, render_callback=lambda f: str(PLATE1))
+        init2 = s2.start()
+        check("B6 change reference frame clears selection and re-inits helper", s2.ref_frame == 1 and len(s2.objects) == 0 and not s2.candidates
+              and s2.use_green_screen is False and "CUDAExecutionProvider" in (init2.get("providers") or []), "ref=%d objects=%d" % (s2.ref_frame, len(s2.objects)))
+        # fresh object after frame change
+        o2 = s2.segment_point(0.5, 0.55)
+        check("B7 click segment after reference frame change adds new object", s2.get_object(o2["id"]) is not None and o2["source"] == "click", o2["label"])
+        s2.remove_object(o2["id"])
+        check("B8 remove object", len(s2.objects) == 0)
+        s2.close()
+    except Exception:
+        import traceback
+        log(traceback.format_exc())
+        check("plate backend exception", False, traceback.format_exc().splitlines()[-1][:160])
+    finally:
+        s.close()
+
+    # bus session: auto-detect proposals + add candidate + click
+    s3 = make_session(OUT / "bus", BUS)
+    try:
+        init = s3.start()
+        check("B9 bus init not green screen", not (init.get("green_screen") or {}).get("green_screen"))
+        cands = s3.auto_detect(5, 8)
+        veh = [c for c in cands if c.get("category") == "vehicle" and 0.15 < (c.get("metrics") or {}).get("area_frac", 0) < 0.5]
+        check("B10 auto_detect returns candidates incl. a vehicle", len(cands) >= 3 and len(veh) >= 1, "%d candidates" % len(cands))
+        ob = s3.add_candidate(veh[0]) if veh else s3.add_candidate(0)
+        check("B11 add_candidate stores auto object with label/category/metrics", ob["source"] == "auto" and ob["category"] == "vehicle"
+              and ob["label"] and ob["mask_file"] and ob["metrics"].get("area_frac", 0) > 0.1, "%s / %s" % (ob["label"], ob["category"]))
+        oc = s3.segment_point(0.45, 0.5)
+        check("B12 click segment adds second object (vehicle)", len(s3.objects) == 2 and oc["category"] == "vehicle" and oc["confidence"] > 0.4,
+              "%s / %s %.2f" % (oc["label"], oc["category"], oc["confidence"]))
+        alts = list(s3.candidates)
+        check("B12b click exposes alternative mask levels linked to the new object",
+              len(alts) >= 1 and all(a.get("replace_id") == oc["id"] for a in alts)
+              and all(os.path.isfile(a.get("mask_file", "")) for a in alts)
+              and all(os.path.normcase(a.get("mask_file", "")) != os.path.normcase(oc["mask_file"]) for a in alts),
+              "alts=%d areas=%s" % (len(alts), [round((a.get("metrics") or {}).get("area_frac", 0), 3) for a in alts]))
+        if alts:
+            ob2 = s3.replace_object_candidate(oc["id"], alts[0])
+            check("B12c replace_object_candidate swaps the mask in place (same id, no extra object)",
+                  ob2["id"] == oc["id"] and len(s3.objects) == 2 and s3.get_object(oc["id"])["mask_file"] == alts[0]["mask_file"],
+                  "label=%s mask=%s" % (ob2["label"], os.path.basename(ob2["mask_file"])))
+        before_ref = s3.get_object(oc["id"])["mask_file"]
+        rf = s3.refine_object(oc["id"], 0.5, 0.92, False)
+        pts = rf.get("prompt_points") or []
+        check("B12d refine_object adds a subtract point, re-segments and replaces the object in place",
+              rf["id"] == oc["id"] and len(s3.objects) == 2 and len(pts) == 2 and pts[-1][2] == 0
+              and os.path.isfile(rf["mask_file"]) and rf["mask_file"] != before_ref and "detected_label" in rf,
+              "pts=%s mask=%s label=%s" % (len(pts), os.path.basename(rf["mask_file"]), rf.get("label")))
+        # screen-key mode can be chosen even if auto-detection missed (bus plate is not a chroma screen)
+        s3.set_green_screen(True)
+        plg, _selg = s3.build_plan("Standard")
+        gso = (plg.get("objects") or [{}])[0]
+        check("B12e forced screen-key mode allowed when auto-detection missed -> CorridorKey no-hint, Combined only",
+              s3.use_green_screen and plg.get("ok") and plg.get("green_screen") and plg["outputs"] == {"combined": True, "separate": False}
+              and (gso.get("pipeline") or {}).get("prompt") == "none" and (gso.get("pipeline") or {}).get("refiner") == "corridorkey",
+              "key=%s outputs=%s pipeline=%s" % (_selg.get("green_screen", {}).get("key"), plg.get("outputs"), gso.get("pipeline_label")))
+        s3.set_green_screen(False)
+        check("B12f turning screen-key mode off restores Combined + Separate defaults",
+              (not s3.use_green_screen) and s3.combined and s3.separate, "combined=%s separate=%s" % (s3.combined, s3.separate))
+        bad = None
+        try:
+            s3.segment_box(0.5, 0.2, 0.5, 0.3)
+        except Exception as exc:
+            bad = str(exc)
+        check("B13 invalid box raises clear backend error", bad is not None and "box" in bad.lower(), str(bad)[:80])
+        s3.clear_objects()
+        check("B14 clear_objects + outputs", len(s3.objects) == 0 and len(s3.candidates) == 0)
+    except Exception:
+        import traceback
+        log(traceback.format_exc())
+        check("bus backend exception", False, traceback.format_exc().splitlines()[-1][:160])
+    finally:
+        s3.close()
+
+    fails = [c for c in checks if not c[1]]
+    RES.write_text(("PASS" if not fails else "FAIL") + "\n" + "\n".join(
+        ("PASS " if ok else "FAIL ") + n + " - " + d for n, ok, d in checks) + "\n", encoding="utf-8")
+    log("== M5 selector backend tests: %s (%d/%d) ==" % ("PASS" if not fails else "FAIL", len(checks) - len(fails), len(checks)))
+    print(LOG.read_text(encoding="utf-8"))
+    return 0 if not fails else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    sys.exit(main())

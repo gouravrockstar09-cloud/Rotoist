@@ -1,0 +1,16 @@
+{
+  "name": "CorridorKey - ViTMatte hint",
+  "description": "ViTMatte refines the SAM mask first, then CorridorKey temporally refines those hint frames with higher trust (0.90 hint quality). Matte-only output.",
+  "order": 40,
+  "values": {
+    "Source": "Image sequence",
+    "Refiner_mode": "ViTMatte \u2192 CorridorKey",
+    "Hint_quality": 0.90,
+    "Carry_hint": true,
+    "Window": "Auto",
+    "Low_VRAM": "Auto",
+    "Internal_resolution": 1.0,
+    "Temporal_smooth": 0.0,
+    "Output_mode": "Matte only"
+  }
+}

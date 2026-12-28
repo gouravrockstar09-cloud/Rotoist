@@ -1,0 +1,141 @@
+{
+ "schemaVersion": 1,
+ "createdUtc": "2026-12-29T08:21:07Z",
+ "sets": {
+  "sam31": {
+   "repo": "https://huggingface.co/promc/sam3.1-onnx",
+   "base_model": "https://huggingface.co/facebook/sam3.1",
+   "note": "Community ONNX export of Meta SAM 3.1 Object Multiplex (interactive + mask-seeded tracking plans).",
+   "license": "SAM License (Meta, 19 Nov 2025) - community ONNX export by promc/sam3.1-onnx (exporter code Apache-2.0); experimental",
+   "root": "models/sam31",
+   "fileCount": 7,
+   "files": [
+    {
+     "path": "onnx/encoder-fp16-1008.onnx",
+     "size": 4830470,
+     "sha256": "910b21a43f9ae71535c43aecac22983eb8fef04bafa6b8304fe9bbdd9d7ea8e3"
+    },
+    {
+     "path": "onnx/interactive-1008.onnx",
+     "size": 174498,
+     "sha256": "2c83770a7982a5a664d974fb96f5c5abf96d7ee457e3d46963f73ee307d7ff95"
+    },
+    {
+     "path": "onnx/encoder-fp16-504-tracking.onnx",
+     "size": 5450323,
+     "sha256": "661b5f069d51a9f3a7e30eda0cf027d9efa9534107c5c02e53ef523405b88464"
+    },
+    {
+     "path": "onnx/tracking-seed.onnx",
+     "size": 309661,
+     "sha256": "a633e22e7e4101626531dfaba73d18de86d1f955c1e8abca893444f9d21551fd"
+    },
+    {
+     "path": "onnx/tracking-step.onnx",
+     "size": 1296819,
+     "sha256": "a33f8312ad82e0545039c68e37623febd66ed8c7bd55373a7d14e54584216d3b"
+    },
+    {
+     "path": "onnx/tracking-step-fixed.onnx",
+     "size": 10753017,
+     "sha256": "3cf351bee90aa69ea8b1aafbfe0ef19a2012fe411386faa6f05a48588741a618"
+    },
+    {
+     "path": "onnx/weights/backbone-fp16.bin",
+     "size": 889192448,
+     "sha256": "8d2d99c813f2989d814323285a756082d0a441900b064c65324b49dff356f826"
+    }
+   ]
+  },
+  "sam3": {
+   "repo": "https://huggingface.co/wkentaro/sam3-onnx-models-v0.7.0",
+   "base_model": "https://huggingface.co/facebook/sam3",
+   "note": "Public fp16 ONNX export of SAM 3 (text prompt path) - legacy/optional; not used by the simple workflow and skipped by the default installer (/Full adds it).",
+   "license": "SAM License (Meta, 19 Nov 2025)",
+   "optional": true,
+   "root": "models/sam3",
+   "fileCount": 4,
+   "files": [
+    {
+     "path": "sam3_image_encoder_fused_fp16.onnx",
+     "size": 929565454,
+     "sha256": "9bb34ce7774c13b36510db4a4c32b15b9b38b6f0439a0d8a4245ac1b20f32708"
+    },
+    {
+     "path": "sam3_language_encoder_fp16.onnx",
+     "size": 808772401,
+     "sha256": "7cec8f527d75461e3f0c2e97134d38d9f57194929b8f5a3e81f03555aaab1588"
+    },
+    {
+     "path": "sam3_decoder_fp16.onnx",
+     "size": 65324190,
+     "sha256": "b5a24f389bdaee26257ba71946a52f629ff1369e47ee8a1f3e2aa14922bb67f3"
+    },
+    {
+     "path": "bpe_simple_vocab_16e6.txt",
+     "size": 3194984,
+     "sha256": "67603cfda2e032ad77b5f8808af37789d590db664b26df8705d2bf8b3c553fc8"
+    }
+   ]
+  },
+  "vitmatte": {
+   "repo": "https://huggingface.co/hustvl/vitmatte-small-composition-1k ; https://huggingface.co/hustvl/vitmatte-base-distinctions-646",
+   "source": "exported locally by tools/export_vitmatte_onnx.py (transformers VitMatteForImageMatting -> ONNX opset 18)",
+   "note": "vitmatte-small.onnx / vitmatte-base.onnx; input pixel_values float[1,4,1024,1024] (RGB (x-0.5)/0.5 + trimap 0/0.50196/1.0), output alpha float[1,1,1024,1024] (sigmoid).",
+   "license": "Code MIT (Hust Vision Lab); HF model cards declare Apache-2.0 for the weights; trained on Composition-1k / Distinctions-646 research datasets",
+   "root": "models/vitmatte",
+   "fileCount": 2,
+   "files": [
+    {
+     "path": "vitmatte-small.onnx",
+     "size": 103948108,
+     "sha256": "e6bad13483ef5dd1572bf48e2440bc2a991874df0c9952da6ccaa10041d92fe8"
+    },
+    {
+     "path": "vitmatte-base.onnx",
+     "size": 387433863,
+     "sha256": "6190c57ad91d23c655a761a8648425f4709ac2bc0d19a42a69cf2087ebe2fc99"
+    }
+   ]
+  },
+  "birefnet": {
+   "repo": "https://huggingface.co/ZhengPeng7/BiRefNet_HR-matting",
+   "source": "exported locally by tools/export_birefnet_onnx.py (torch dynamo exporter + onnxscript, opset 22 / ONNX DeformConv)",
+   "note": "birefnet_hr_matting_1024.onnx + .onnx.data; input image float[1,3,1024,1024] RGB [0,1] ImageNet-normalised; output logits [1,1,1024,1024] (sigmoid). Optional trimap guide only.",
+   "license": "MIT (Copyright 2024 ZhengPeng/BiRefNet); HR-matting weights trained on research matting datasets",
+   "root": "models/birefnet",
+   "fileCount": 2,
+   "files": [
+    {
+     "path": "birefnet_hr_matting_1024.onnx",
+     "size": 7167381,
+     "sha256": "a9eba6dfa1860858d1e1256c98e2c869ba27c1e6bc71b8151193a817eea15dcc"
+    },
+    {
+     "path": "birefnet_hr_matting_1024.onnx.data",
+     "size": 887469096,
+     "sha256": "f6b97e2fcb0d9229bd200c14ef37bab7d7bfc5ef4db0c127b4aecda675afb954"
+    }
+   ]
+  },
+  "classifier": {
+   "source": "exported locally by tools/export_classifier_onnx.py (torchvision MobileNet_V3_Small_Weights DEFAULT, ImageNet-1K -> ONNX opset 17)",
+   "note": "Optional object identification for Rotoist's simple node (friendly Selector labels). mobilenet_v3_small.onnx input float[1,3,224,224] RGB ImageNet-normalised; 1000 logits; imagenet_labels.json has labels + licence. Missing model -> generic object category + geometry metrics.",
+   "license": "torchvision BSD-3-Clause; weights trained on ImageNet-1K (research/benchmark dataset terms)",
+   "root": "models/classifier",
+   "fileCount": 2,
+   "files": [
+    {
+     "path": "mobilenet_v3_small.onnx",
+     "size": 10181044,
+     "sha256": "9e246b18a49991a12599b8f84f7e0d0de1cb85401da422c0ff1fc6927c8df753"
+    },
+    {
+     "path": "imagenet_labels.json",
+     "size": 16886,
+     "sha256": "39ea9decf827cec84b01707b5328d689311025f387922148a70866a8794db6a4"
+    }
+   ]
+  }
+ }
+}

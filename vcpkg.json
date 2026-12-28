@@ -1,0 +1,14 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "rotoist",
+  "version-string": "1.0.0",
+  "description": "Rotoist — prompt-driven matte extraction and temporal refinement for Nuke (build manifest)",
+  "builtin-baseline": "86ca3afa1af6ac43be1ecebd4245aa129a82b278",
+  "dependencies": [
+    {
+      "name": "openimageio",
+      "default-features": true,
+      "features": ["webp", "openjpeg", "gif", "jpegxl", "tools"]
+    }
+  ]
+}

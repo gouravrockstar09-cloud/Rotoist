@@ -1,0 +1,251 @@
+#! C:/Program Files/Nuke17.1v2/nuke-17.1.2.dll -nx
+version 17.1 v2
+Root {
+ inputs 0
+ gsv  {
+  __default__ {
+  } 
+}
+ name examples/Rotoist_example.nk
+ format "2048 1556 0 0 2048 1556 1 2K_Super_35(full-ap)"
+ proxy_type scale
+ proxy_format "1024 778 0 0 1024 778 1 1K_Super_35(full-ap)"
+ colorManagement Nuke
+ workingSpaceLUT 0
+ monitorLut sRGB
+ monitorOutLUT rec709
+ int8Lut 0
+ int16Lut 0
+ logLut 0
+ floatLut 0
+}
+Read {
+ inputs 0
+ file_type exr
+ file C:/path/to/plate/plate.####.exr
+ last 24
+ in_colorspace scene_linear
+ out_colorspace scene_linear
+ name Read_Plate
+ xpos -200
+ ypos -150
+}
+Group {
+ name Rotoist1
+ knobChanged "import rotoist_simple; rotoist_simple.knob_changed(nuke.thisNode(), nuke.thisKnob())"
+ tile_color 0xe08a2eff
+ selected true
+ xpos 80
+ ypos 60
+ addUserKnob {20 rotoist l Rotoist}
+ addUserKnob {26 about l "" +STARTLINE T "<b>Rotoist</b> &nbsp; select objects → quality → cache mattes"}
+ addUserKnob {2 cache_dir l "cache folder" t "Required. Where this node saves its plate cache, analysis/selection, work and out mattes. All subfolders are created automatically; only the requested mattes are written under out/."}
+ cache_dir C:/path/to/cache/Rotoist_shot01
+ addUserKnob {22 open_cache l open T "import rotoist_simple; rotoist_simple.open_cache(nuke.thisNode())" +STARTLINE}
+ addUserKnob {22 select_objects l "  Select objects…  " t "Open the Rotoist Selector window: auto-detect/click/box objects, labels, Combined/Separate matte needs, then Quality & auto plan." T "import rotoist_simple; rotoist_simple.select_objects(nuke.thisNode())" +STARTLINE}
+ addUserKnob {26 selection_summary l selection T "no objects selected — press Select objects…"}
+ addUserKnob {4 chroma_keyer l "chroma keyer" t "Manual chroma keyer selector. Auto (detect): when a green/blue screen is detected the Selector asks whether to key the screen (CorridorKey) or select separate mattes. CorridorKey (key screen): use Rotoist as a chroma keyer — the whole frame is keyed with CorridorKey without hints (Combined matte only); Selector opens in keying mode and Run Rotoist keys directly. CorridorKey + chroma hint: CorridorKey is guided by an automated rough foreground hint computed per frame from the detected screen colour. CorridorKey + subject hint: CorridorKey is guided by an automatically detected subject hint (Rough = SAM mask hint, Standard/Best = ViTMatte → CorridorKey). Keying modes auto-detect the frames containing the screen and compute only that keying range. Separate mattes: never key, always select objects." M {"Auto (detect)" "CorridorKey (key screen)" "CorridorKey + chroma hint" "CorridorKey + subject hint" "Separate mattes"}}
+ addUserKnob {4 quality t "Artist expectation only — Rough (fast rough result, no auto-probe, no CorridorKey), Standard (production default, targeted auto-probe, CorridorKey on sequences when it helps), Best (best matte: broader auto-probe, ViTMatte Base + hair/guide + CorridorKey where beneficial). No manual settings: the tool chooses the preset per object." M {Rough Standard Best}}
+ quality Standard
+ addUserKnob {4 preview_matte l "preview matte" M {Combined}}
+ addUserKnob {22 run_rotoist l "  Run Rotoist  " t "Cache the plate range, run the planned per-object refiners and write the requested mattes under <cache>/out." T "import rotoist_simple; rotoist_simple.run(nuke.thisNode())" +STARTLINE}
+ addUserKnob {22 cancel_rotoist l Cancel T "import rotoist_simple; rotoist_simple.cancel(nuke.thisNode())" +STARTLINE}
+ addUserKnob {22 create_reads l "Create Reads" T "import rotoist_simple; rotoist_simple.make_reads(nuke.thisNode())" +STARTLINE}
+ addUserKnob {6 start_fresh l "start fresh" t "Optional: ignore cached plate / engine frames and bake everything from scratch (default off — an interrupted bake resumes automatically)." -STARTLINE}
+ addUserKnob {26 status T "not run — set a cache folder, select objects, then press Run Rotoist"}
+ addUserKnob {26 div_range l "frame range"}
+ addUserKnob {3 range_first l first}
+ range_first 1
+ addUserKnob {3 range_last l last}
+ range_last 24
+ addUserKnob {22 range_from_input l "from input" -STARTLINE T "import rotoist_simple; rotoist_simple.range_from_input(nuke.thisNode())"}
+ addUserKnob {22 range_from_viewer l in/out T "import rotoist_simple; rotoist_simple.range_from_viewer(nuke.thisNode())" +STARTLINE}
+ addUserKnob {1 selection_json +INVISIBLE}
+ addUserKnob {1 plan_json +INVISIBLE}
+ addUserKnob {1 preview_items +INVISIBLE}
+ addUserKnob {3 ready +INVISIBLE}
+ addUserKnob {3 rendering +INVISIBLE}
+ addUserKnob {3 rendering_ref +INVISIBLE}
+ addUserKnob {3 job_running +INVISIBLE}
+ addUserKnob {3 ref_frame +INVISIBLE}
+ ref_frame 1
+ addUserKnob {1 progress_json +INVISIBLE}
+ addUserKnob {20 progress l Progress}
+ addUserKnob {52 bake_progress l "" +STARTLINE T __import__('rotoist_monitor').progress_knob(nuke.thisNode()) +STARTLINE}
+ addUserKnob {20 howto l "How to use"}
+ addUserKnob {26 help_text l "" +STARTLINE T "\n<b>Rotoist — simple workflow</b><br><br>\n<b>1.</b> Connect a plate to the input.<br>\n<b>2.</b> Set <b>cache folder</b> — everything is created there: <i>plate/, analysis/, work/, out/, logs/</i>.<br>\n<b>3.</b> Press <b>Select objects…</b>: auto-detect candidates or click/box objects in the Selector window, choose\n<b>Combined</b> and/or <b>Separate per object</b> mattes, then press <i>Next</i>. Blue/green screen? The Selector asks\n<i>Key the screen (CorridorKey)</i> or <i>Separate mattes</i>; you can also set <b>chroma keyer</b> manually to\n<i>CorridorKey (key screen)</i> (no hint), <i>CorridorKey + chroma hint</i> (automated rough foreground hint from the\nscreen colour) or <i>CorridorKey + subject hint</i> (automatically detected subject hint: SAM mask hint in Rough,\nViTMatte → CorridorKey in Standard/Best) and press Run directly. Keying modes auto-detect the frames containing the\nscreen and compute only that keying range.<br>\n<b>4.</b> Pick <b>Quality</b> (Rough / Standard / Best). Rotoist automatically chooses the best preset per object — e.g. ball → fast\nViTMatte, character/hair → ViTMatte + hair + CorridorKey, green screen → CorridorKey without hint — and shows the auto plan.<br>\n<b>5.</b> Press <b>Run Rotoist</b>. Completed mattes appear in <i>&lt;cache&gt;/out/combined/</i> and/or\n<i>&lt;cache&gt;/out/objects/obj01_&lt;label&gt;/</i>; the node shows the chosen matte (<b>preview matte</b>) after the run.\n<b>Create Reads</b> builds display-ready matte readers beside the node (also refreshed automatically after each run).<br><br>\nQuality is only your expectation: Rough = fast result (no auto-probe, no CorridorKey), Standard = production default\n(auto preset, targeted auto-probe when useful, CorridorKey on sequences when it helps), Best = best matte (broader\nautomatic preset probe; ViTMatte Base + hair/guide + CorridorKey where beneficial).\n"}
+}
+ Input {
+  inputs 0
+  name Plate
+  xpos 0
+  ypos -420
+ }
+set N1436c000 [stack 0]
+ Write {
+  file "\[value parent.cache_dir]/plate/plate.%06d.exr"
+  file_type exr
+  first_part rgba
+  raw true
+  create_directories true
+  in_colorspace scene_linear
+  out_colorspace scene_linear
+  ocioColorspace scene_linear
+  display default
+  view sRGB
+  name Write_plate
+  xpos 200
+  ypos -320
+  disable {{!parent.rendering}}
+ }
+push $N1436c000
+ Write {
+  file "\[value parent.cache_dir]/analysis/reference.png"
+  file_type png
+  create_directories true
+  checkHashOnRead false
+  in_colorspace scene_linear
+  out_colorspace scene_linear
+  ocioColorspace scene_linear
+  display default
+  view sRGB
+  name Write_ref
+  xpos 420
+  ypos -320
+  disable {{!parent.rendering_ref}}
+ }
+push $N1436c000
+ Reformat {
+  type "to box"
+  box_width 960
+  box_height 506
+  resize fit
+  name Reformat_probe
+  xpos 620
+  ypos -320
+ }
+ Write {
+  file "\[value parent.cache_dir]/analysis/range_probe/probe.%06d.png"
+  file_type png
+  create_directories true
+  checkHashOnRead false
+  in_colorspace scene_linear
+  out_colorspace scene_linear
+  ocioColorspace scene_linear
+  display default
+  view sRGB
+  name Write_probe
+  xpos 800
+  ypos -320
+  disable {{!parent.rendering_ref}}
+ }
+ OFXcom.vfxtoolset.rotoist_v0 {
+  inputs 0
+  Source "Image sequence"
+  Sequence ""
+  Range "From Input"
+  First 0
+  Last 0
+  Step 1
+  Layer ""
+  Input_colour_space Auto
+  OCIO_config ""
+  Input_OCIO_space ""
+  Device "CUDA (GPU)"
+  Threads 8
+  Prompt Text
+  Text_prompt ""
+  Text_index 0
+  Text_score_threshold 0.5
+  Box_x1 0
+  Box_y1 0
+  Box_x2 0
+  Box_y2 0
+  Points ""
+  Mask_file ""
+  Reference_frame 0
+  Track true
+  Objects ""
+  Refiner_mode ViTMatte
+  ViTMatte_model Small
+  Trimap_erode 15
+  Trimap_dilate 40
+  ViTMatte_pad 0.1
+  Hair_pass true
+  BiRefNet_guide false
+  Hint_quality 0.75
+  Carry_hint true
+  Window Auto
+  Low_VRAM Auto
+  Internal_resolution 1
+  Despill 0.5
+  Backend_folder ""
+  Worker "CorridorKey worker: not loaded"
+  Feather 0
+  Grow_/_shrink 0
+  Black 0
+  White 1
+  Gamma 1
+  Binarize false
+  Binarize_threshold 0.5
+  Guided_filter_radius 0
+  Guided_filter_eps 0.01
+  Remove_sprinkles 0
+  Fill_holes 0
+  Temporal_smooth 0
+  Output_mode "Matte only"
+  Output_pattern ""
+  Bit_depth Auto
+  EXR_compression ZIP
+  Matte_channel_(EXR) A
+  Frame_offset 0
+  Overwrite true
+  Cache_folder ""
+  Models_folder ""
+  Auto_bake true
+  Keep_intermediates false
+  Status idle
+  Progress 0
+  Version "Rotoist 1.2.0  ·  com.vfxtoolset.rotoist"
+  Models ""
+  ORT_/_CUDA "press 'Refresh diagnostics' to probe ONNX Runtime"
+  OIIO_formats ""
+  CK_backend_status ""
+  OCIO ""
+  Log_file ""
+  name Engine
+  xpos -300
+  ypos -220
+ }
+ Read {
+  inputs 0
+  raw true
+  in_colorspace scene_linear
+  out_colorspace scene_linear
+  name Read_preview
+  xpos -200
+  ypos -200
+  disable {{!parent.ready}}
+ }
+ Expression {
+  channel0 rgb
+  expr0 a
+  channel3 alpha
+  expr3 a
+  name Matte_rgba
+  xpos -200
+  ypos -150
+ }
+push $N1436c000
+ Switch {
+  inputs 2
+  which {{parent.ready}}
+  name Switch_ready
+  xpos 0
+ }
+ Output {
+  name Output1
+  xpos 0
+  ypos 80
+ }
+end_group

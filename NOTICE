@@ -1,0 +1,10 @@
+Rotoist
+Copyright 2026 Rotoist contributors
+
+Rotoist is licensed under the Apache License, Version 2.0 (see LICENSE).
+Third-party components (bundled libraries, model weights and external tools) remain under their own
+licences; see THIRD_PARTY_NOTICES.md, docs/LICENSES.md and the licenses/ folder.
+
+Rotoist is an independent project and is not affiliated with, sponsored or endorsed by Foundry
+(Nuke), Corridor Digital LLC (CorridorKey), Meta Platforms, Inc. (SAM), or the model authors.
+All product and company names are trademarks of their respective owners.

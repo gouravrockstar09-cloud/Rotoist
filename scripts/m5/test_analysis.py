@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""M5 analysis helper tests (SAM 3.1 proposals/click/box, MobileNetV3 classifier, metrics, green-screen, fallback).
+
+Run: tools\\refenv\\Scripts\\python.exe scripts\\m5\\test_analysis.py
+Needs CUDA runtime DLLs reachable (Nuke dir + refenv torch/lib prepended to PATH by the test).
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+M5 = ROOT / "cache" / "Rotoist" / "m5"
+OUT = M5 / "test_analysis"
+LOG = M5 / "test_analysis.log"
+RES = M5 / "test_analysis.result.txt"
+HELPER = ROOT / "engine" / "rotoist_analysis.py"
+MODELS = ROOT / "models"
+PLATE = ROOT / "cache" / "Rotoist" / "m2" / "inputs" / "plate_2k_png" / "plate.000000.png"
+BUS = ROOT / "cache" / "Rotoist" / "m1" / "text_test" / "bus_move" / "bus.000000.png"
+
+checks = []
+lines = []
+
+
+def log(s):
+    lines.append(str(s))
+    LOG.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def check(name, ok, detail=""):
+    checks.append((name, bool(ok), detail))
+    log(("  [PASS] " if ok else "  [FAIL] ") + name + (" - " + detail if detail else ""))
+
+
+class Helper:
+    def __init__(self, log_path):
+        env = dict(os.environ)
+        for var in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE"):
+            env.pop(var, None)
+        paths = [r"C:\Program Files\Nuke17.1v2", str(ROOT / "tools" / "refenv" / "Lib" / "site-packages" / "torch" / "lib")]
+        env["PATH"] = os.pathsep.join(paths + [env.get("PATH", "")])
+        env["PYTHONUNBUFFERED"] = "1"; env["PYTHONIOENCODING"] = "utf-8"; env["PYTHONNOUSERSITE"] = "1"
+        self.err = open(log_path, "ab")
+        self.p = subprocess.Popen([sys.executable, "-u", str(HELPER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=self.err, text=True, encoding="utf-8", errors="replace",
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, cwd=str(ROOT / "engine"))
+
+    def call(self, req, timeout=240):
+        t0 = time.time()
+        self.p.stdin.write(json.dumps(req) + "\n"); self.p.stdin.flush()
+        line = self.p.stdout.readline()
+        if not line:
+            raise RuntimeError("helper died rc=%s" % self.p.poll())
+        r = json.loads(line)
+        r["_elapsed"] = time.time() - t0
+        return r
+
+    def close(self):
+        try:
+            self.call({"cmd": "shutdown"}, timeout=10)
+        except Exception:
+            pass
+        try:
+            self.p.wait(timeout=5)
+        except Exception:
+            self.p.kill()
+        try:
+            self.err.close()
+        except Exception:
+            pass
+
+
+def main():
+    if OUT.exists():
+        shutil.rmtree(OUT, ignore_errors=True)
+    OUT.mkdir(parents=True, exist_ok=True)
+    helper_log = M5 / "test_analysis_stderr.log"
+    if helper_log.exists():
+        helper_log.unlink()
+    h = Helper(helper_log)
+    try:
+        # ---------------- plate: synthetic green-screen ellipse ----------------
+        o = OUT / "plate"; o.mkdir()
+        r = h.call({"cmd": "init", "image": str(PLATE), "models_dir": str(MODELS), "out_dir": str(o), "use_cuda": True})
+        init = r
+        check("A1 init plate: 2048x1080, CUDA provider, classifier loaded, fast", r.get("ok") and r.get("width") == 2048
+              and r.get("height") == 1080 and "CUDAExecutionProvider" in (r.get("providers") or []) and r.get("classifier")
+              and r.get("encoder_ms", 1e9) < 8000 and r["_elapsed"] < 12,
+              "elapsed %.2fs load %.0fms enc %.0fms providers=%s" % (r["_elapsed"], r.get("load_ms", 0), r.get("encoder_ms", 0), r.get("providers")))
+        gs = r.get("green_screen") or {}
+        check("A2 green-screen detection on synthetic green plate", gs.get("green_screen") and gs.get("key") == "green" and gs.get("fraction", 0) > 0.9, str(gs))
+        r = h.call({"cmd": "segment", "box": [0.35, 0.3, 0.65, 0.8]})
+        m = r.get("metrics") or {}
+        check("A3 box prompt returns ellipse mask with metrics", r.get("ok") and os.path.isfile(r.get("mask_file", ""))
+              and 0.08 < m.get("area_frac", 0) < 0.16 and 1.4 < m.get("complexity", 0) < 3.5
+              and abs(m.get("bbox", [0, 0, 0, 0])[0] - 0.338) < 0.02 and r["_elapsed"] < 2.0,
+              "area %.4f cplx %.2f bbox %s %.2fs" % (m.get("area_frac", -1), m.get("complexity", -1), m.get("bbox"), r["_elapsed"]))
+        check("A4 box prompt classification low-confidence synthetic falls back to object category",
+              r.get("ok") and r.get("category") in ("object", "ball", "vehicle") and 0.0 <= r.get("confidence", 1) <= 1.0,
+              "%s / %s %.2f" % (r.get("label"), r.get("category"), r.get("confidence", 0)))
+
+        # ---------------- bus: real-ish image, proposals + click + classifier ----------------
+        o = OUT / "bus"; o.mkdir()
+        r = h.call({"cmd": "init", "image": str(BUS), "models_dir": str(MODELS), "out_dir": str(o), "use_cuda": True})
+        check("A5 init bus: 810x1080, not green screen", r.get("ok") and r.get("width") == 810 and r.get("height") == 1080
+              and not (r.get("green_screen") or {}).get("green_screen"), str(r.get("green_screen")))
+        r = h.call({"cmd": "segment", "point": [0.45, 0.5]})
+        m = r.get("metrics") or {}
+        check("A6 click on bus -> vehicle class, mask area plausible", r.get("ok") and 0.2 < m.get("area_frac", 0) < 0.4
+              and r.get("category") == "vehicle" and r.get("confidence", 0) > 0.4 and os.path.isfile(r.get("mask_file", "")) and r["_elapsed"] < 2.0,
+              "%s / %s conf %.2f area %.3f %.2fs" % (r.get("label"), r.get("category"), r.get("confidence", 0), m.get("area_frac", -1), r["_elapsed"]))
+        r = h.call({"cmd": "propose", "grid": 5, "max": 8})
+        cands = r.get("candidates") or []
+        veh = [c for c in cands if c.get("category") == "vehicle" and 0.15 < (c.get("metrics") or {}).get("area_frac", 0) < 0.5]
+        check("A7 auto proposals: >=3 candidates, a vehicle candidate with mask file + metrics", r.get("ok") and len(cands) >= 3 and len(veh) >= 1
+              and all(os.path.isfile(c.get("mask_file", "")) for c in cands) and r["_elapsed"] < 8.0,
+              "%d candidates (%d vehicle) %.2fs: %s" % (len(cands), len(veh), r["_elapsed"], [(c.get("id"), c.get("label"), c.get("category"), round(c.get("confidence", 0), 2)) for c in cands[:4]]))
+        r = h.call({"cmd": "segment", "point": [0.45, 0.5]})
+        m = r.get("metrics") or {}
+        alts = r.get("alternatives") or []
+        alt_areas = [float((a.get("metrics") or {}).get("area_frac", 0)) for a in alts]
+        check("A8b click segment returns alternative mask levels (distinct files + metrics, linked by prompt)",
+              r.get("ok") and len(alts) >= 1 and all(os.path.isfile(a.get("mask_file", "")) for a in alts)
+              and all(os.path.normcase(a.get("mask_file", "")) != os.path.normcase(r.get("mask_file", "")) for a in alts)
+              and all(a.get("source") == "click" for a in alts)
+              and all(abs(ar - float(m.get("area_frac", 0))) > 0.002 for ar in alt_areas),
+              "main area %.3f; alts %s" % (m.get("area_frac", -1), [(a.get("id"), round(ar, 3), a.get("category")) for a, ar in zip(alts, alt_areas)]))
+        r = h.call({"cmd": "segment", "points": [[0.45, 0.5, 1], [0.08, 0.08, 0]], "tag": "refine"})
+        m = r.get("metrics") or {}
+        mkeys = ("size", "thin_score", "edge_align", "soft_edge", "hole_count", "hole_frac", "speck_count")
+        check("A8c labelled multi-point segment (add/subtract refine) + richer planner metrics",
+              r.get("ok") and "refine_" in os.path.basename(r.get("mask_file", "")) and os.path.isfile(r.get("mask_file", ""))
+              and all(k in m for k in mkeys) and m.get("size") == [810, 1080],
+              "area %.3f keys=%s" % (m.get("area_frac", -1), [k for k in mkeys if k in m]))
+        r = h.call({"cmd": "segment", "points": [[0.5, 0.5, 1], [1.5, 0.2, 0]]})
+        check("A8d invalid refine point rejected clearly", r.get("ok") is False and "normalized" in str(r.get("error", "")).lower(), str(r.get("error"))[:90])
+        # segment box
+        r = h.call({"cmd": "segment", "box": [0.25, 0.3, 0.78, 0.72]})
+        check("A8 box segment on bus returns mask", r.get("ok") and (r.get("metrics") or {}).get("area_frac", 0) > 0.03 and os.path.isfile(r.get("mask_file", "")),
+              "area %.3f %s / %s" % ((r.get("metrics") or {}).get("area_frac", -1), r.get("label"), r.get("category")))
+        # error path: empty point / invalid box
+        r = h.call({"cmd": "segment", "box": [0.8, 0.2, 0.1, 0.3]})
+        check("A9 invalid box rejected cleanly", r.get("ok") is False and "box" in str(r.get("error", "")).lower(), str(r.get("error"))[:100])
+
+        # ---------------- classifier missing fallback (models dir junction without classifier) ----------------
+        tmodels = OUT / "models_no_cls"; tmodels.mkdir()
+        try:
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(tmodels / "sam31"), str(MODELS / "sam31")], check=True, capture_output=True)
+            o = OUT / "noclass"; o.mkdir()
+            r = h.call({"cmd": "init", "image": str(BUS), "models_dir": str(tmodels), "out_dir": str(o), "use_cuda": True})
+            check("A10 classifier missing -> classifier False, helper still works", r.get("ok") and r.get("classifier") is False, "classifier=%s" % r.get("classifier"))
+            r = h.call({"cmd": "segment", "point": [0.45, 0.5]})
+            check("A11 classifier missing fallback label=object, category=object, confidence 0",
+                  r.get("ok") and r.get("label") == "object" and r.get("category") == "object" and r.get("confidence") == 0.0,
+                  "%s / %s %.1f" % (r.get("label"), r.get("category"), r.get("confidence", -1)))
+        finally:
+            try:
+                os.rmdir(str(tmodels / "sam31"))
+            except Exception:
+                pass
+    except Exception:
+        import traceback
+        log(traceback.format_exc())
+        check("analysis test exception", False, traceback.format_exc().splitlines()[-1][:160])
+    finally:
+        h.close()
+    fails = [c for c in checks if not c[1]]
+    RES.write_text(("PASS" if not fails else "FAIL") + "\n" + "\n".join(
+        ("PASS " if ok else "FAIL ") + n + " - " + d for n, ok, d in checks) + "\n", encoding="utf-8")
+    log("== M5 analysis helper tests: %s (%d/%d) ==" % ("PASS" if not fails else "FAIL", len(checks) - len(fails), len(checks)))
+    print(LOG.read_text(encoding="utf-8"))
+    return 0 if not fails else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    sys.exit(main())

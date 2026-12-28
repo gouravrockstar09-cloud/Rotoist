@@ -1,0 +1,17 @@
+{
+  "name": "Multi-object cutout - CorridorKey",
+  "description": "For Objects lists (up to 16 objects, union matte): CorridorKey cutout/despilled foreground + Keep intermediates so per-object masks stay in the job cache.",
+  "order": 60,
+  "values": {
+    "Source": "Image sequence",
+    "Refiner_mode": "CorridorKey",
+    "Hint_quality": 0.75,
+    "Carry_hint": true,
+    "Window": "Auto",
+    "Low_VRAM": "Auto",
+    "Internal_resolution": 1.0,
+    "Despill": 0.50,
+    "Keep_intermediates": true,
+    "Output_mode": "RGBA cutout"
+  }
+}

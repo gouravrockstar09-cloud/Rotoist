@@ -1,0 +1,38 @@
+// Rotoist core — chroma-key screen detection + automated chroma hint mattes (shared by engine and CLI).
+// Mirrors engine/rotoist_analysis.py::_detect_green_screen internals so detection, scan-chroma and the CorridorKey
+// auto-chroma hint agree. Input values are display-referred RGB (as returned by readImage / PNG).
+#pragma once
+#include "common.h"
+#include <string>
+#include <vector>
+
+namespace rotoist {
+
+struct ChromaInfo {
+    bool detected = false;
+    std::string key;                // "green" | "blue" when detected
+    std::string candidateKey;       // best candidate kind even when below the detection threshold ("green"/"blue")
+    float fraction = 0.0f;          // coherent screen coverage of valid pixels (0 when not detected)
+    float fractionFrame = 0.0f;     // same, over all pixels
+    float candidateCoverage = 0.0f; // raw candidate coverage even when not detected (diagnostics / scan range)
+    float borderFraction = 0.0f;
+    float largestComponent = 0.0f;
+    int sides = 0;
+    float confidence = 0.0f;
+    float medianRgb[3] = {0, 0, 0};
+    float satFloor = 0.075f;
+    float satP85 = 0.0f;
+};
+
+// Detect a green/blue chroma screen on a full-resolution RGB float image (whole-frame region detector:
+// 640 px preview, dark bars ignored, adaptive saturation floor, green 62-178 / blue 172-268 hue bands,
+// blue/green excess, border/side/coverage/largest-component scoring + partial pale-backdrop rule).
+ChromaInfo detectChromaScreen(const float* rgb, int w, int h);
+
+// Build a full-resolution CorridorKey foreground hint matte (1 = keep/foreground, 0 = screen) for one frame.
+// Detection runs on the frame; when no screen is detected the hint is all-foreground (1.0). When detected, the
+// screen mask (same colour rules + morphology) is limited to coherent components (touching the frame border or
+// >= 8% of the frame), softened (3x3) and bilinearly upsampled to full resolution. Returns the frame's info.
+ChromaInfo buildChromaHint(const float* rgb, int w, int h, std::vector<float>& hint);
+
+} // namespace rotoist

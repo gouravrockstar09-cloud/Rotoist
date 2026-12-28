@@ -1,0 +1,17 @@
+{
+  "name": "Green screen cutout - CorridorKey",
+  "description": "No SAM hint (green-screen key): CorridorKey alpha + despilled linear foreground RGBA cutout (Despill 0.5) exported as EXR/PNG.",
+  "order": 50,
+  "values": {
+    "Source": "Image sequence",
+    "Prompt": "None (CK green screen)",
+    "Refiner_mode": "CorridorKey",
+    "Hint_quality": 0.75,
+    "Carry_hint": true,
+    "Window": "Auto",
+    "Low_VRAM": "Auto",
+    "Internal_resolution": 1.0,
+    "Despill": 0.50,
+    "Output_mode": "RGBA cutout"
+  }
+}

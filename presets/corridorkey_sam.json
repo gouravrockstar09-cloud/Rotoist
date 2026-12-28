@@ -1,0 +1,16 @@
+{
+  "name": "CorridorKey - SAM mask hint",
+  "description": "Temporal CorridorKey 2.0 refiner driven by the SAM 3.1 tracked mask as hint (0.75 hint quality), matte-only output. Windows picked automatically.",
+  "order": 30,
+  "values": {
+    "Source": "Image sequence",
+    "Refiner_mode": "CorridorKey",
+    "Hint_quality": 0.75,
+    "Carry_hint": true,
+    "Window": "Auto",
+    "Low_VRAM": "Auto",
+    "Internal_resolution": 1.0,
+    "Temporal_smooth": 0.0,
+    "Output_mode": "Matte only"
+  }
+}

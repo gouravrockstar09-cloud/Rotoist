@@ -1,0 +1,18 @@
+{
+  "name": "Fast 2K - ViTMatte Small",
+  "description": "Default fast per-frame path: ViTMatte-S with the hair consensus pass, no guide, matte-only EXR. Good for 2K/4K rushes and previews.",
+  "order": 10,
+  "values": {
+    "Refiner_mode": "ViTMatte",
+    "ViTMatte_model": "Small",
+    "Hair_pass": true,
+    "BiRefNet_guide": false,
+    "Trimap_erode": 15.0,
+    "Trimap_dilate": 40.0,
+    "ViTMatte_pad": 0.10,
+    "Guided_filter_radius": 0,
+    "Guided_filter_eps": 0.01,
+    "Temporal_smooth": 0.0,
+    "Output_mode": "Matte only"
+  }
+}

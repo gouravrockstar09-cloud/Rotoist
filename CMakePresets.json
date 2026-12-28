@@ -1,0 +1,46 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vs2022-x64",
+      "displayName": "Visual Studio 2022 x64 (Rotoist)",
+      "description": "Configure Rotoist into build/core with the installed vcpkg OpenImageIO and pinned ONNX Runtime SDK",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/core",
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "${sourceDir}/third_party/vcpkg_installed/x64-windows"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "displayName": "Release (all targets)",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "release-ofx",
+      "displayName": "Release Rotoist.ofx bundle",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Release",
+      "targets": ["Rotoist"]
+    },
+    {
+      "name": "release-cli",
+      "displayName": "Release rotoist_cli",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Release",
+      "targets": ["rotoist_cli"]
+    }
+  ]
+}

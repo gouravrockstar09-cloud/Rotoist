@@ -1,0 +1,592 @@
+// rotoist_cli - headless engine CLI: doctor / formats / format-test / tokenize / ocio / run
+#include "oiio_io.h"
+#include "ort_env.h"
+#include "sam31.h"
+#include "trimap.h"
+#include "vitmatte.h"
+#include "post.h"
+#include "tokenizer.h"
+#include "sam3_text.h"
+#include "birefnet.h"
+#include "ocio.h"
+#include "chroma.h"
+#include <OpenImageIO/imageio.h>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <map>
+#include <set>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+using namespace rotoist;
+
+#ifndef ROTOIST_VERSION
+#define ROTOIST_VERSION "1.2.0"
+#endif
+
+// Locate the program root from the executable location: walk up until a folder with engine/ck_worker.py or
+// config/ocio is found (dev layout: <root>/build/core/bin/Release/rotoist_cli.exe; packaged: <root>/bin/...).
+static std::string defaultProgramRoot() {
+#ifdef _WIN32
+    char buf[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::filesystem::path d = std::filesystem::path(std::string(buf, n)).parent_path();
+        for (std::filesystem::path p = d; !p.empty(); p = p.parent_path()) {
+            if (std::filesystem::exists(p / "engine" / "ck_worker.py") || std::filesystem::exists(p / "config" / "ocio"))
+                return p.generic_string();
+            if (p == p.root_path()) break;
+        }
+        std::filesystem::path p = d;
+        for (int i = 0; i < 4 && p.has_relative_path(); ++i) p = p.parent_path();
+        return p.generic_string();
+    }
+#endif
+    return std::filesystem::current_path().generic_string();
+}
+static std::string defaultModelsDir() { return defaultProgramRoot() + "/models"; }
+
+static std::string opt1(const std::map<std::string, std::vector<std::string>>& o, const std::string& k, const std::string& def = "") {
+    auto it = o.find(k);
+    return (it == o.end() || it->second.empty()) ? def : it->second.back();
+}
+static bool flag(const std::map<std::string, std::vector<std::string>>& o, const std::string& k) { return o.count(k) > 0; }
+static double optd(const std::map<std::string, std::vector<std::string>>& o, const std::string& k, double def) {
+    auto it = o.find(k); return (it == o.end() || it->second.empty()) ? def : std::stod(it->second.back());
+}
+static int opti(const std::map<std::string, std::vector<std::string>>& o, const std::string& k, int def) {
+    auto it = o.find(k); return (it == o.end() || it->second.empty()) ? def : std::stoi(it->second.back());
+}
+
+static void usage() {
+    std::cout <<
+        "rotoist_cli <command> [options]\n"
+        "  doctor [--models-dir D]        report OIIO / ORT / model availability\n"
+        "  formats                        list OIIO input/output formats\n"
+        "  format-test [--dir D]          write/read matte in every supported format\n"
+        "  combine-mattes --output <pattern> [--first N --last N] [--bits 16|32] [--channel A|Y] <dir|pattern> ...\n"
+        "                                 pixel-wise max union of matte sequences (first channel, EXR)\n"
+        "  scan-chroma --sequence <dir|pattern> [--first N --last N --step N]\n"
+        "                                 per-frame blue/green chroma screen scan + suggested keying range (JSON)\n"
+        "  tokenize \"text\" ...            print CLIP-BPE token ids (context 32) - debug/parity\n"
+        "  run --input <dir|pattern> --output <dir|pattern> [--first N --last N --step N]\n"
+        "      prompts : --text \"person, red car\" [--text-threshold 0.5] [--text-index 0]\n"
+        "                | --box x1 y1 x2 y2 | --point x,y,label ... | --mask-prompt <image>\n"
+        "                --ref-frame N (default first frame)\n"
+        "      refiner : --refiner none|vitmatte   --vitmatte-model small|base\n"
+        "                --trimap-erode 15 --trimap-dilate 40 --vitmatte-pad 0.10  --hair-pass  --guide\n"
+        "      post    : --feather px  --black 0 --white 1  --binarize thr\n"
+        "                --guided-radius px --guided-eps 0.01  --sprinkles areaPx  --fill-holes areaPx  --temporal 0..1\n"
+        "      misc    : --models-dir D  --device cpu|cuda  --threads N\n"
+        "                --input-colorspace auto|srgb|linear  --layer NAME  --no-track\n"
+        "                --ocio-space <name>  --ocio-config <ocio file>\n"
+        "                --dump-masks <dir>   --exr-bits 16|32\n"
+        "  ocio list [--config <ocio file>]                       list OCIO color spaces + scene_linear role\n"
+        "  ocio convert <in> <out> --from <space|scene_linear> --to <space|scene_linear> [--config F] [--bits 32]\n";
+}
+
+// ------------------------------------------------------------------ doctor
+static int cmdDoctor(const std::map<std::string, std::vector<std::string>>& o) {
+    std::string models = opt1(o, "models-dir", defaultModelsDir());
+    std::cout << "Rotoist CLI " << ROTOIST_VERSION << "\n";
+    std::cout << "OIIO version : " << OIIO_VERSION_STRING << "\n";
+    std::cout << "OIIO inputs  : " << inputFormatList() << "\n";
+    std::cout << "OIIO outputs : " << outputFormatList() << "\n";
+    try {
+        auto& env = OrtRuntime::get();
+        (void)env;
+        std::cout << "ORT version  : " << OrtGetApiBase()->GetVersionString() << "\n";
+        auto prov = OrtRuntime::availableProviders();
+        std::cout << "ORT providers: ";
+        for (size_t i = 0; i < prov.size(); ++i) std::cout << (i ? "," : "") << prov[i];
+        std::cout << "\n";
+    } catch (const std::exception& e) {
+        std::cout << "ORT error    : " << e.what() << "\n";
+    }
+    std::vector<std::string> need = {
+        "/sam31/onnx/encoder-fp16-1008.onnx", "/sam31/onnx/interactive-1008.onnx",
+        "/sam31/onnx/encoder-fp16-504-tracking.onnx", "/sam31/onnx/tracking-seed.onnx",
+        "/sam31/onnx/tracking-step.onnx", "/sam31/onnx/tracking-step-fixed.onnx",
+        "/sam31/onnx/weights/backbone-fp16.bin",
+        "/vitmatte/vitmatte-small.onnx", "/vitmatte/vitmatte-base.onnx",
+        "/birefnet/birefnet_hr_matting_1024.onnx", "/birefnet/birefnet_hr_matting_1024.onnx.data",
+    };
+    // optional: legacy SAM 3 text-prompt set (not used by the simple workflow; skipped by default) + auto-classifier
+    const std::vector<std::string> optional = {
+        "/sam3/sam3_image_encoder_fused_fp16.onnx", "/sam3/sam3_language_encoder_fp16.onnx",
+        "/sam3/sam3_decoder_fp16.onnx", "/sam3/bpe_simple_vocab_16e6.txt",
+        "/classifier/mobilenet_v3_small.onnx", "/classifier/imagenet_labels.json",
+    };
+    bool allok = true;
+    for (auto& r : need) {
+        bool ok = std::filesystem::exists(models + r);
+        allok = allok && ok;
+        std::cout << (ok ? "  [ok]   " : "  [MISS] ") << models << r << "\n";
+    }
+    for (auto& r : optional) {
+        bool ok = std::filesystem::exists(models + r);
+        bool isSam3 = r.rfind("/sam3/", 0) == 0;
+        std::cout << (ok ? "  [ok]   " : "  [opt]  ") << models << r
+                  << (ok ? "" : (isSam3 ? "  (optional legacy SAM 3 text-prompt set; install with /Full)" : "  (optional auto-classifier export)"))
+                  << "\n";
+    }
+    std::cout << (allok ? "doctor: PASS\n" : "doctor: FAIL (missing files)\n");
+    return allok ? 0 : 1;
+}
+
+// ------------------------------------------------------------------ formats
+static int cmdFormats() {
+    std::cout << "input : " << inputFormatList() << "\n";
+    std::cout << "output: " << outputFormatList() << "\n";
+    return 0;
+}
+
+// ------------------------------------------------------------------ format-test
+static int cmdFormatTest(const std::map<std::string, std::vector<std::string>>& o) {
+    std::string dir = opt1(o, "dir", defaultProgramRoot() + "/cache/Rotoist/m1/format_test");
+    std::filesystem::create_directories(dir);
+    const int w = 64, h = 48;
+    ImageF src; src.w = w; src.h = h; src.full_w = w; src.full_h = h; src.rgb.assign((size_t)w * h * 3, 0.5f);
+    std::vector<float> alpha((size_t)w * h);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) alpha[(size_t)y * w + x] = (float)x / (float)(w - 1);
+    const std::vector<std::string> exts = {".exr", ".dpx", ".tif", ".png", ".jpg", ".tga", ".webp", ".jp2", ".gif", ".pgm", ".bmp", ".hdr"};
+    int fails = 0;
+    std::cout << std::left << std::setw(6) << "ext" << std::setw(22) << "status" << "channels/type  maxdiff\n";
+    for (auto& e : exts) {
+        std::string path = (std::filesystem::path(dir) / ("matte" + e)).generic_string();
+        try {
+            WriteOptions wo;
+            writeMatte(path, src, alpha, wo);
+            auto in = OIIO::ImageInput::open(path);
+            if (!in) throw std::runtime_error("reopen failed: " + OIIO::geterror());
+            const OIIO::ImageSpec& sp = in->spec();
+            std::vector<float> buf((size_t)sp.width * sp.height * sp.nchannels);
+            in->read_image(0, 0, 0, sp.nchannels, OIIO::TypeDesc::FLOAT, buf.data());
+            in->close();
+            float maxd = 0.0f;
+            if (sp.width == w && sp.height == h) {
+                int nc = sp.nchannels;
+                for (size_t i = 0; i < (size_t)w * h; ++i) {
+                    float ref = alpha[i];
+                    maxd = std::max(maxd, std::fabs(clamp01(buf[i * nc]) - ref));
+                }
+            }
+            std::string st = (sp.width == w && sp.height == h) ? "ok" : "size-mismatch";
+            if (st != "ok") fails++;
+            std::cout << std::left << std::setw(6) << e << std::setw(22) << st
+                      << sp.nchannels << "ch " << std::setw(10) << sp.format << "  " << std::fixed << std::setprecision(4) << maxd
+                      << "  (" << std::filesystem::file_size(path) << " B)\n";
+        } catch (const std::exception& ex) {
+            fails++;
+            std::cout << std::left << std::setw(6) << e << "FAIL: " << ex.what() << "\n";
+        }
+    }
+    std::cout << (fails ? "format-test: FAIL\n" : "format-test: PASS\n");
+    return fails ? 1 : 0;
+}
+
+// ------------------------------------------------------------------ combine-mattes (union of matte sequences)
+static int cmdCombine(const std::map<std::string, std::vector<std::string>>& o, const std::vector<std::string>& pos) {
+    const std::string outPat = opt1(o, "output");
+    if (outPat.empty()) throw std::runtime_error("combine-mattes: --output <pattern> is required");
+    if (pos.empty()) throw std::runtime_error("combine-mattes: at least one input folder/pattern is required");
+    const bool hasFirst = o.count("first") > 0, hasLast = o.count("last") > 0;
+    const int first = hasFirst ? opti(o, "first", INT32_MIN) : INT32_MIN;
+    const int last = hasLast ? opti(o, "last", INT32_MAX) : INT32_MAX;
+    std::vector<Sequence> seqs;
+    for (const auto& p : pos) seqs.push_back(resolveSequence(p, first, last, 1));
+    WriteOptions wo;
+    wo.bits = opti(o, "bits", 0);                       // 0/16 -> half EXR, 32 -> float EXR
+    wo.matte_channel = opt1(o, "channel", "A");
+    wo.exr_compression = opt1(o, "compression", "zip");
+    const auto frames = seqs[0].frames;
+    // every input must contain the same frame numbers
+    for (size_t k = 1; k < seqs.size(); ++k) {
+        if (seqs[k].frames != frames)
+            throw std::runtime_error("combine-mattes: input " + std::to_string(k + 1) + " (" + pos[k] + ") has a different frame list");
+    }
+    int written = 0;
+    for (int f : frames) {
+        int w = 0, h = 0;
+        std::vector<float> acc;
+        for (size_t k = 0; k < seqs.size(); ++k) {
+            const std::string p = framePath(seqs[k], f);
+            if (!std::filesystem::exists(p))
+                throw std::runtime_error("combine-mattes: frame " + std::to_string(f) + " missing: " + p);
+            int ww = 0, hh = 0;
+            std::vector<float> a = readGrayRaw(p, &ww, &hh);
+            if (k == 0) { w = ww; h = hh; acc = std::move(a); }
+            else {
+                if (ww != w || hh != h)
+                    throw std::runtime_error("combine-mattes: size mismatch at frame " + std::to_string(f) + " in " + p);
+                for (size_t i = 0; i < acc.size(); ++i) acc[i] = std::max(acc[i], a[i]);
+            }
+        }
+        const std::string outPath = formatOutPath(outPat, f);
+        const auto parent = std::filesystem::path(outPath).parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent);
+        ImageF meta = readImageInfo(framePath(seqs[0], f));
+        if (meta.w != w || meta.h != h) throw std::runtime_error("combine-mattes: input size differs from header at frame " + std::to_string(f));
+        for (auto& v : acc) v = std::min(1.0f, std::max(0.0f, v));
+        writeMatte(outPath, meta, acc, wo);
+        written++;
+    }
+    std::cout << "combine-mattes: " << written << " frame(s) from " << seqs.size() << " input(s) -> " << outPat << "\n";
+    return 0;
+}
+
+// ------------------------------------------------------------------ scan-chroma (auto keying range)
+static int cmdScanChroma(const std::map<std::string, std::vector<std::string>>& o, const std::vector<std::string>& pos) {
+    std::string seqArg = opt1(o, "sequence", "");
+    if (seqArg.empty() && !pos.empty()) seqArg = pos[0];
+    if (seqArg.empty()) throw std::runtime_error("scan-chroma: --sequence <folder|pattern> is required");
+    const bool hasFirst = o.count("first") > 0, hasLast = o.count("last") > 0;
+    const int first = hasFirst ? opti(o, "first", INT32_MIN) : INT32_MIN;
+    const int last = hasLast ? opti(o, "last", INT32_MAX) : INT32_MAX;
+    const int step = std::max(1, opti(o, "step", 1));
+    Sequence seq = resolveSequence(seqArg, first, last, step);
+    if (seq.frames.empty()) throw std::runtime_error("scan-chroma: no frames found for " + seqArg);
+    struct Row { int f; ChromaInfo ci; };
+    std::vector<Row> rows;
+    int nDet = 0;
+    std::map<std::string, int> keyCount;
+    for (int f : seq.frames) {
+        ImageF img = readImage(framePath(seq, f), ReadOptions{});
+        ChromaInfo ci = detectChromaScreen(img.rgb.data(), img.w, img.h);
+        if (ci.detected) { ++nDet; keyCount[ci.key]++; }
+        rows.push_back(Row{f, ci});
+    }
+    std::vector<int> det;
+    for (const auto& r : rows) if (r.ci.detected) det.push_back(r.f);
+    int rgFirst = 0, rgLast = 0;
+    if (!det.empty()) {
+        int s = det.front(), e = det.front();
+        int bs = s, be = e;
+        for (size_t i = 1; i < det.size(); ++i) {
+            if (det[i] - e - 1 <= 2) { e = det[i]; }
+            else {
+                if (e - s > be - bs) { bs = s; be = e; }
+                s = e = det[i];
+            }
+        }
+        if (e - s > be - bs) { bs = s; be = e; }
+        rgFirst = bs; rgLast = be;
+    }
+    std::string key;
+    int bestN = -1;
+    for (const auto& kv : keyCount) if (kv.second > bestN) { bestN = kv.second; key = kv.first; }
+    auto esc = [](const std::string& s) { std::string r; for (char c : s) { if (c == '"' || c == '\\') r += '\\'; r += c; } return r; };
+    std::ostringstream js;
+    js << "{\"ok\": true, \"sequence\": \"" << esc(seq.pattern) << "\", \"first\": " << seq.first << ", \"last\": " << seq.last
+       << ", \"step\": " << seq.step << ", \"frames_scanned\": " << rows.size() << ", \"detected_count\": " << nDet
+       << ", \"key\": \"" << esc(key) << "\", \"detected_frames\": [";
+    for (size_t i = 0; i < det.size(); ++i) js << (i ? ", " : "") << det[i];
+    js << "], \"keying_range\": ";
+    if (det.empty()) js << "null";
+    else js << "{\"first\": " << rgFirst << ", \"last\": " << rgLast << ", \"frames\": " << (rgLast - rgFirst + 1) << "}";
+    js << ", \"frames\": [";
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        js << (i ? ", " : "") << "{\"frame\": " << r.f << ", \"detected\": " << (r.ci.detected ? "true" : "false")
+           << ", \"key\": \"" << esc(r.ci.key) << "\", \"candidate_key\": \"" << esc(r.ci.candidateKey) << "\""
+           << ", \"coverage\": " << std::fixed << std::setprecision(4) << r.ci.fraction
+           << ", \"candidate_coverage\": " << r.ci.candidateCoverage
+           << ", \"confidence\": " << r.ci.confidence << ", \"border\": " << r.ci.borderFraction << "}";
+    }
+    js << "]}";
+    std::cout << js.str() << "\n";
+    return 0;
+}
+
+// ------------------------------------------------------------------ tokenize (debug / parity)
+static int cmdTokenize(const std::map<std::string, std::vector<std::string>>& o, const std::vector<std::string>& pos) {
+    const std::string models = opt1(o, "models-dir", defaultModelsDir());
+    ClipTokenizer tok(models + "/sam3/bpe_simple_vocab_16e6.txt");
+    for (auto& t : pos) {
+        auto ids = tok.tokenize(t, 32);
+        std::cout << "{\"text\":\"" << t << "\",\"tokens\":[";
+        for (size_t i = 0; i < ids.size(); ++i) std::cout << (i ? "," : "") << ids[i];
+        std::cout << "]}\n";
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ ocio (list / convert)
+static int cmdOcio(const std::map<std::string, std::vector<std::string>>& o, const std::vector<std::string>& pos) {
+    const std::string sub = pos.empty() ? "list" : pos[0];
+    const std::string cfg = opt1(o, "config", "");
+    if (sub == "list") {
+        OcioConfigInfo info = ocioInspect(cfg);
+        if (!info.ok) { std::cerr << "OCIO error: " << info.error << "\n"; return 1; }
+        std::cout << "OCIO config: " << (cfg.empty() ? std::string("$OCIO") : cfg) << "\n";
+        std::cout << "scene_linear role: " << info.sceneLinear << "\n";
+        std::cout << "color spaces (" << info.spaces.size() << "):\n";
+        for (auto& s : info.spaces) std::cout << "  " << s << "\n";
+        return 0;
+    }
+    if (sub == "convert") {
+        if (pos.size() < 3) throw std::runtime_error("ocio convert <in> <out> --from <space> --to <space|scene_linear> [--config cfg] [--bits 32]");
+        const std::string in = pos[1], out = pos[2];
+        const std::string from = opt1(o, "from", "scene_linear"), to = opt1(o, "to", "scene_linear");
+        ImageF img = readImageLinear(in, ReadOptions{"", "linear", "", ""});   // stored values as-is (negatives clamp to 0)
+        std::vector<float> rgb = img.rgb;
+        ocioConvert(rgb.data(), (size_t)img.w * img.h, from, to, cfg);
+        WriteOptions wo; wo.bits = opti(o, "bits", 32) == 16 ? 16 : 32;
+        writeRgbImage(out, img.w, img.h, rgb, wo);
+        std::cout << "ocio converted " << img.w << "x" << img.h << "  " << from << " -> " << to << " : " << out << "\n";
+        return 0;
+    }
+    throw std::runtime_error("unknown ocio subcommand: " + sub);
+}
+
+// ------------------------------------------------------------------ run
+static std::vector<float> readGrayMask(const std::string& path, int w, int h) {
+    ImageF m = readImage(path, ReadOptions{"", "srgb"});
+    if (m.w != w || m.h != h) throw std::runtime_error("mask prompt size mismatch");
+    std::vector<float> r((size_t)w * h);
+    for (size_t i = 0; i < r.size(); ++i) r[i] = (m.rgb[i * 3] > 0.5f) ? 1.0f : 0.0f;
+    return r;
+}
+
+static int cmdRun(const std::map<std::string, std::vector<std::string>>& o) {
+    const std::string input = opt1(o, "input");
+    const std::string output = opt1(o, "output");
+    if (input.empty() || output.empty()) { usage(); return 1; }
+    const std::string models = opt1(o, "models-dir", defaultModelsDir());
+    const bool use_cuda = opt1(o, "device", "cpu") == "cuda";
+    const int threads = opti(o, "threads", 6);
+    const int first = opti(o, "first", INT32_MIN), last = opti(o, "last", INT32_MAX);
+    const int step = std::max(1, opti(o, "step", 1));
+    ReadOptions ro; ro.colorspace = opt1(o, "input-colorspace", "auto"); ro.layer = opt1(o, "layer", "");
+
+    Sequence seq = resolveSequence(input, first, last, step);
+    std::string outPat = outputPattern(output, seq, "matte", "");
+    std::string masksDir = opt1(o, "dump-masks", "");
+    if (!masksDir.empty()) std::filesystem::create_directories(masksDir);
+
+    const int refFrame = opti(o, "ref-frame", seq.frames.front());
+    int refIdx = -1;
+    for (size_t i = 0; i < seq.frames.size(); ++i) if (seq.frames[i] == refFrame) refIdx = (int)i;
+    if (refIdx < 0) throw std::runtime_error("ref-frame not inside the resolved frame range");
+
+    // prompts
+    std::vector<PointPrompt> pts;
+    if (o.count("point")) for (auto& s : o.at("point")) {
+        float x = 0, y = 0; int lab = 1;
+        if (std::sscanf(s.c_str(), "%f,%f,%d", &x, &y, &lab) < 2) throw std::runtime_error("bad --point (want x,y,label): " + s);
+        pts.push_back({x, y, lab});
+    }
+    float box[4] = {0, 0, 0, 0}; bool hasBox = false;
+    if (o.count("box")) {
+        auto& b = o.at("box");
+        if (b.size() != 4) throw std::runtime_error("--box needs 4 numbers x1 y1 x2 y2");
+        for (int i = 0; i < 4; ++i) box[i] = std::stof(b[i]);
+        hasBox = true;
+    }
+    const std::string maskPrompt = opt1(o, "mask-prompt", "");
+    const std::string textPrompt = opt1(o, "text", "");
+    const float textThr = (float)optd(o, "text-threshold", 0.5);
+    const int textIndex = opti(o, "text-index", 0);
+    const bool hairPass = flag(o, "hair-pass");
+    const bool useGuide = flag(o, "guide");
+    const bool doTrack = !flag(o, "no-track") && seq.frames.size() > 1;
+    const std::string refiner = opt1(o, "refiner", "vitmatte");
+    const std::string vmModel = opt1(o, "vitmatte-model", "small");
+    const float erode = (float)optd(o, "trimap-erode", 15.0);
+    const float dilate = (float)optd(o, "trimap-dilate", 40.0);
+    const float padFrac = (float)optd(o, "vitmatte-pad", 0.10);
+    const float featherPx = (float)optd(o, "feather", 0.0);
+    const float black = (float)optd(o, "black", 0.0), white = (float)optd(o, "white", 1.0);
+    const float binThr = (float)optd(o, "binarize", -1.0);
+    const int guidedRadius = opti(o, "guided-radius", 0);
+    const float guidedEps = (float)optd(o, "guided-eps", 0.01);
+    const int sprinkles = opti(o, "sprinkles", 0);
+    const int fillHoleArea = opti(o, "fill-holes", 0);
+    const float temporal = (float)optd(o, "temporal", 0.0);
+    if (!opt1(o, "ocio-space", "").empty()) {
+        ro.ocioSpace = opt1(o, "ocio-space", "");
+        ro.ocioConfig = opt1(o, "ocio-config", "");
+    }
+    WriteOptions wo;
+    if (opti(o, "exr-bits", 16) == 32) wo.bits = 32;
+
+    std::cout << "sequence: " << seq.describe() << "\nref frame: " << refFrame << "  device: " << (use_cuda ? "cuda" : "cpu")
+              << "  refiner: " << refiner << (refiner == "vitmatte" ? ("/" + vmModel + (hairPass ? "+hair" : "") + (useGuide ? "+guide" : "")) : "") << "\n";
+
+    const double t0 = nowMs();
+    auto& env = OrtRuntime::get();
+
+    ImageF ref = readImage(framePath(seq, refFrame), ro);
+    std::cout << "ref image: " << ref.w << "x" << ref.h << (ref.from_exr ? " (exr->sRGB)" : "") << "\n";
+
+    MaskF refMask;
+    double samMs = 0.0;
+    const bool textMode = !textPrompt.empty();
+    const bool interactiveMode = !textMode && maskPrompt.empty();
+    if (!maskPrompt.empty() && !textMode) {
+        refMask.w = ref.w; refMask.h = ref.h; refMask.a = readGrayMask(maskPrompt, ref.w, ref.h);
+    }
+    if (textMode) {
+        const double ts = nowMs();
+        Sam3Text st(env, models + "/sam3", models + "/sam3/bpe_simple_vocab_16e6.txt", use_cuda, threads);
+        auto dets = st.detect(ref, textPrompt, textThr, 16);
+        std::cout << "SAM 3 text \"" << textPrompt << "\": " << dets.size() << " detection(s) above " << textThr << "\n";
+        for (size_t k = 0; k < dets.size(); ++k) {
+            std::cout << "  [" << k << "] score=" << std::fixed << std::setprecision(4) << dets[k].score
+                      << " box(px)=" << dets[k].box[0] * ref.w << "," << dets[k].box[1] * ref.h << ","
+                      << dets[k].box[2] * ref.w << "," << dets[k].box[3] * ref.h << "\n";
+        }
+        if (dets.empty()) throw std::runtime_error("SAM 3 text prompt produced no detection above threshold");
+        int pick = std::min(std::max(0, textIndex), (int)dets.size() - 1);
+        refMask = std::move(dets[pick].mask);
+        samMs += nowMs() - ts;
+        size_t area = 0; for (auto v : refMask.a) area += (v > 0.5f);
+        std::cout << "  picked [" << pick << "], mask " << 100.0 * area / refMask.a.size() << "% area\n";
+    }
+
+    // SAM 3.1 sessions (interactive for box/point prompts; tracker whenever tracking is enabled)
+    std::unique_ptr<Sam31> sam;
+    if (interactiveMode || doTrack) {
+        const double ts = nowMs();
+        sam = std::make_unique<Sam31>(env, models + "/sam31", use_cuda, threads);
+        samMs += nowMs() - ts;
+    }
+    if (interactiveMode) {
+        const double ts = nowMs();
+        refMask = sam->segment(ref, pts, hasBox ? box : nullptr);
+        samMs += nowMs() - ts;
+        size_t area = 0; for (auto v : refMask.a) area += (v > 0.5f);
+        std::cout << "SAM 3.1 interactive: mask " << 100.0 * area / refMask.a.size() << "% area\n";
+    }
+
+    // tracking (forward + backward from reference frame)
+    std::map<int, MaskF> masks;
+    masks[refFrame] = refMask;
+    int notPresent = 0;
+    if (doTrack) {
+        const double ts = nowMs();
+        sam->seed(ref, refMask.a);
+        for (size_t i = (size_t)refIdx + 1; i < seq.frames.size(); ++i) {
+            ImageF im = readImage(framePath(seq, seq.frames[i]), ro);
+            MaskF m; float score = 0.0f;
+            bool present = sam->step(im, m, score);
+            if (!present) notPresent++;
+            masks[seq.frames[i]] = std::move(m);
+            std::cout << "  track f" << seq.frames[i] << " score=" << std::fixed << std::setprecision(2) << score << (present ? "" : " (absent)") << "\n";
+        }
+        sam->seed(ref, refMask.a);
+        for (int i = refIdx - 1; i >= 0; --i) {
+            ImageF im = readImage(framePath(seq, seq.frames[i]), ro);
+            MaskF m; float score = 0.0f;
+            bool present = sam->step(im, m, score);
+            if (!present) notPresent++;
+            masks[seq.frames[i]] = std::move(m);
+            std::cout << "  track f" << seq.frames[i] << " score=" << std::fixed << std::setprecision(2) << score << (present ? "" : " (absent)") << "\n";
+        }
+        samMs += nowMs() - ts;
+    }
+
+    if (!masksDir.empty()) {
+        for (auto& kv : masks) {
+            std::string mp = (std::filesystem::path(masksDir) / ("mask." + std::to_string(kv.first) + ".exr")).generic_string();
+            writeGray(mp, kv.second.w, kv.second.h, kv.second.a, WriteOptions{});
+        }
+    }
+
+    // refiner (+ optional BiRefNet HR guide for the trimap)
+    std::unique_ptr<VitMatte> vm;
+    std::unique_ptr<BiRefNetGuide> guide;
+    if (refiner == "vitmatte") {
+        const double ts = nowMs();
+        std::string mp = models + (vmModel == "base" ? "/vitmatte/vitmatte-base.onnx" : "/vitmatte/vitmatte-small.onnx");
+        vm = std::make_unique<VitMatte>(env, mp, use_cuda, threads);
+        if (useGuide) guide = std::make_unique<BiRefNetGuide>(env, models + "/birefnet/birefnet_hr_matting_1024.onnx", use_cuda, threads);
+        samMs += nowMs() - ts;
+    }
+
+    double vmMs = 0.0, ioMs = 0.0;
+    std::vector<float> prevAlpha;
+    for (int f : seq.frames) {
+        const double tf0 = nowMs();
+        ImageF img = (f == refFrame) ? ref : readImage(framePath(seq, f), ro);
+        ioMs += nowMs() - tf0;
+        MaskF& m = masks[f];
+        std::vector<float> alpha;
+        if (refiner == "vitmatte") {
+            const double tv = nowMs();
+            std::vector<float> tri;
+            if (guide) {
+                std::vector<float> gm = guide->predict(img);
+                tri = makeTrimap(m, erode, dilate, &gm);
+            } else {
+                tri = makeTrimap(m, erode, dilate);
+            }
+            alpha = hairPass ? vm->refineHair(img, tri, padFrac, 32) : vm->refine(img, tri, padFrac, 32);
+            vmMs += nowMs() - tv;
+        } else {
+            alpha = m.a;
+        }
+        if (guidedRadius > 0) guidedFilter(alpha, img, guidedRadius, guidedEps);
+        if (featherPx > 0.1f) feather(alpha, img.w, img.h, featherPx);
+        if (sprinkles > 0 || fillHoleArea > 0) cleanComponents(alpha, img.w, img.h, sprinkles, fillHoleArea);
+        if (black != 0.0f || white != 1.0f) applyLevels(alpha, black, white);
+        if (binThr >= 0.0f) binarize(alpha, binThr);
+        if (temporal > 0.0f && !prevAlpha.empty() && prevAlpha.size() == alpha.size()) temporalBlend(alpha, prevAlpha, temporal);
+        prevAlpha = alpha;
+        const double tw = nowMs();
+        const std::string outPath = formatOutPath(outPat, f);
+        writeMatte(outPath, img, alpha, wo);
+        ioMs += nowMs() - tw;
+        std::cout << "  wrote frame " << f << " -> " << outPath << "\n";
+    }
+
+    std::cout << std::fixed << std::setprecision(2)
+              << "done: " << seq.frames.size() << " frames in " << (nowMs() - t0) / 1000.0 << " s"
+              << "  (load+sam3.1 " << samMs / 1000.0 << " s, vitmatte " << vmMs / 1000.0 << " s, io " << ioMs / 1000.0 << " s"
+              << (notPresent ? (", absent frames " + std::to_string(notPresent)).c_str() : "") << ")\n";
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        if (argc < 2) { usage(); return 1; }
+        std::string cmd = argv[1];
+        std::map<std::string, std::vector<std::string>> o;
+        std::vector<std::string> pos;
+        for (int i = 2; i < argc; ++i) {
+            std::string s = argv[i];
+            if (s.rfind("--", 0) != 0) { pos.push_back(s); continue; }
+            if (s.rfind("--", 0) == 0) {
+                std::string k = s.substr(2);
+                if (k == "box") {                      // --box x1 y1 x2 y2 (or comma separated single token)
+                    if (i + 4 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) { for (int j = 0; j < 4; ++j) o[k].push_back(argv[++i]); }
+                    else if (i + 1 < argc) { std::string csv = argv[++i]; for (auto& ch : csv) if (ch == ',') ch = ' '; std::istringstream is(csv); std::string t; while (is >> t) o[k].push_back(t); }
+                    continue;
+                }
+                bool isFlag = (k == "no-track");
+                if (!isFlag && i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) o[k].push_back(argv[++i]);
+                else o[k].push_back("1");
+            }
+        }
+        if (cmd == "doctor") return cmdDoctor(o);
+        if (cmd == "formats") return cmdFormats();
+        if (cmd == "format-test") return cmdFormatTest(o);
+        if (cmd == "combine-mattes") return cmdCombine(o, pos);
+        if (cmd == "scan-chroma") return cmdScanChroma(o, pos);
+        if (cmd == "ocio") return cmdOcio(o, pos);
+        if (cmd == "tokenize") return cmdTokenize(o, pos);
+        if (cmd == "run") return cmdRun(o);
+        usage(); return 1;
+    } catch (const std::exception& e) {
+        std::cerr << "ERROR: " << e.what() << "\n";
+        return 2;
+    }
+}

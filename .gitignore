@@ -1,0 +1,31 @@
+# --- Rotoist .gitignore -----------------------------------------------------
+# Build outputs / local binaries / release staging (built by scripts\build.ps1 or install.cmd)
+/build/
+/dist/
+/release/
+/cache/
+
+# Large local assets (fetched / installed locally, never in git)
+/models/*
+!/models/manifest.json
+/third_party/
+/tools/*
+!/tools/*.py
+!/tools/requirements*.txt
+
+# Test artifacts / baseline snapshots
+/docs/baseline/
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Logs / temp / editor backup files
+*.log
+*.tmp
+*.bak
+*.part
+*~
+.DS_Store
+Thumbs.db

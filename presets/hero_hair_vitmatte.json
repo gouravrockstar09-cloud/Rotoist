@@ -1,0 +1,18 @@
+{
+  "name": "Hero hair - ViTMatte Base + guide",
+  "description": "Slowest in-process quality path: ViTMatte-B, hair pass, BiRefNet HR guide and a light guided filter for fine hair/fur hero frames.",
+  "order": 20,
+  "values": {
+    "Refiner_mode": "ViTMatte",
+    "ViTMatte_model": "Base",
+    "Hair_pass": true,
+    "BiRefNet_guide": true,
+    "Trimap_erode": 15.0,
+    "Trimap_dilate": 40.0,
+    "ViTMatte_pad": 0.10,
+    "Guided_filter_radius": 4,
+    "Guided_filter_eps": 0.01,
+    "Temporal_smooth": 0.0,
+    "Output_mode": "Matte only"
+  }
+}

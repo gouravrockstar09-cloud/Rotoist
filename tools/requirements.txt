@@ -1,0 +1,9 @@
+# Rotoist full helper environment (tools\refenv, Python 3.12)
+# Runtime packages + optional model export tooling (tools\export_*_onnx.py, tools\ref_sam3_text.py).
+# install.cmd only needs requirements-runtime.txt; prebuilt exported ONNX models come from the release
+# asset, so torch/torchvision/transformers are optional (install manually or with this file for exports).
+-r requirements-runtime.txt
+torch>=2.4
+torchvision>=0.19
+transformers>=4.45
+requests>=2.31
