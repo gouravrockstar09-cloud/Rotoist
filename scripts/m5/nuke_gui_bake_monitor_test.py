@@ -350,9 +350,11 @@ def check_done():
                 ww._invoke("open_viewer")
             except Exception:
                 pass
-        check("PT6 Create Reads connects primary reader to Viewer input A; Open in Viewer works from Progress tab",
-              len(readers) == 2 and inp is not None and inp.name() == "Read_RotoistMon_Combined" and "shown in Viewer" in stcr,
-              "readers=%s viewer_input=%s status=%s" % ([r.name() for r in readers], inp.name() if inp is not None else None, stcr[:100]))
+        rl = nuke.layers(readers[0]) if readers else []
+        check("PT6 Create Reads connects primary AOV reader to Viewer input A; Open in Viewer works from Progress tab",
+              len(readers) == 1 and inp is not None and inp.name() == "Read_RotoistMon_Mattes" and "shown in Viewer" in stcr
+              and "combined" in rl and "obj01_minibus" in rl,
+              "readers=%s viewer_input=%s status=%s layers=%s" % ([r.name() for r in readers], inp.name() if inp is not None else None, stcr[:100], rl))
     except Exception:
         log("viewer EXC\n" + traceback.format_exc())
         check("PT6 viewer exception", False, traceback.format_exc().splitlines()[-1][:160])

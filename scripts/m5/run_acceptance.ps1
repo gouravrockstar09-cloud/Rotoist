@@ -29,6 +29,10 @@ if ($LASTEXITCODE -ne 0) { throw 'selector backend tests FAILED' }
 & $py (Join-Path $ProgramRoot 'scripts\m5\test_progress.py') | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) { throw 'polish unit tests FAILED' }
 
+Write-Host '[m5] 2b/8 offline updater regression (Rotoist-Update -Check / apply / preserve / rollback)'
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ProgramRoot 'scripts\m5\test_updater_offline.ps1') | Select-Object -Last 8 | ForEach-Object { Write-Host $_ }
+if ($LASTEXITCODE -ne 0) { throw 'offline updater regression FAILED' }
+
 Write-Host "[m5] 3/8 Nuke headless M5 suite (OFX_PLUGIN_PATH=$OfxDir; VRAM sampled)"
 $t0 = Get-Date
 $p = Start-Process -FilePath $nuke -ArgumentList '-t', (Join-Path $ProgramRoot 'scripts\m5\nuke_m5_tests.py') -PassThru -WindowStyle Hidden `
@@ -77,7 +81,8 @@ if (-not $SkipGui) {
     $guiTests = @(
         @{ Script = 'nuke_gui_selector_test.py'; Log = 'gui_selector_test.log'; Res = 'gui_selector_test.result.txt'; Label = 'GUI selector + zoom/refine'; Timeout = 300000 },
         @{ Script = 'nuke_gui_bake_monitor_test.py'; Log = 'gui_bake_monitor_test.log'; Res = 'gui_bake_monitor_test.result.txt'; Label = 'GUI Progress tab + Viewer'; Timeout = 300000 },
-        @{ Script = 'nuke_gui_chroma_frame_test.py'; Log = 'gui_chroma_frame_test.log'; Res = 'gui_chroma_frame_test.result.txt'; Label = 'GUI chroma prompt + Viewer frame'; Timeout = 300000 }
+        @{ Script = 'nuke_gui_chroma_frame_test.py'; Log = 'gui_chroma_frame_test.log'; Res = 'gui_chroma_frame_test.result.txt'; Label = 'GUI chroma prompt + Viewer frame'; Timeout = 300000 },
+        @{ Script = 'nuke_gui_completion_error_test.py'; Log = 'gui_completion_error_test.log'; Res = 'gui_completion_error_test.result.txt'; Label = 'GUI bake completion with Viewer open'; Timeout = 300000 }
     )
     $gi = 0
     foreach ($gt in $guiTests) {

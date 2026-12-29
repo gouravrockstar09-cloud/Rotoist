@@ -218,9 +218,12 @@ def test_node_and_draft_both():
     reads = sorted(n.name() for n in nuke.root().nodes() if n.name().startswith("Read_" + g.name() + "_") and rotoist_simple._is_our_reader(n))
     inside = [n.name() for n in g.nodes() if n.name().startswith("Read_" + g.name() + "_") or n.name() == "Rotoist_cache_" + g.name()]
     bds = [n.name() for n in nuke.root().nodes() if n.name() == "Rotoist_cache_" + g.name()]
-    check("M5-1l Create Reads auto-created 2 root-level reader groups + backdrop (none inside the Group)",
-          len(reads) == 2 and len(bds) == 1 and not inside,
-          "reads=%s backdrop=%s inside=%s" % (reads, bds, inside))
+    reader_node = nuke.root().node("Read_%s_Mattes" % g.name())
+    rl = nuke.layers(reader_node) if reader_node is not None else []
+    check("M5-1l Create Reads auto-created 1 root-level AOV reader group (combined + object layers) + backdrop (none inside the Group)",
+          reads == ["Read_%s_Mattes" % g.name()] and len(bds) == 1 and not inside
+          and "combined" in rl and "obj01_ball" in rl,
+          "reads=%s backdrop=%s inside=%s layers=%s" % (reads, bds, inside, rl))
     return g, cache, vals
 
 
@@ -354,11 +357,11 @@ def test_ck_and_greenscreen():
     t0 = time.time()
     st = rotoist_simple.run(g2)
     run_s = time.time() - t0
-    files = output_files(cache, "combined")
+    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/no_hint_standard/no_hint_standard.*.exr"))
     mans = engine_manifests(cache)
     gs_ck = any((m.get("prompt") or {}).get("type") == "none" for m in mans)
     check("M5-5d green-screen run completes with CorridorKey (no SAM hint) and writes combined matte",
-          st.startswith("done:") and files == ["combined.0000.exr", "combined.0001.exr"] and len(mans) == 1 and gs_ck,
+          st.startswith("done:") and files == ["no_hint_standard.0000.exr", "no_hint_standard.0001.exr"] and len(mans) == 1 and gs_ck,
           "%.1fs · %s · manifests=%d" % (run_s, st, len(mans)))
     copy_outputs(cache, VER + "/t5_green")
 

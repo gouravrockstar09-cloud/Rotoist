@@ -22,6 +22,43 @@ def quality_label(quality):
     return QUALITY_LABELS.get(q, str(quality))
 
 
+KEYING_HINTS = ("none", "chroma", "subject")
+KEYING_HINT_SLUGS = {"none": "no_hint", "chroma": "chroma_hint", "subject": "subject_hint"}
+KEYING_HINT_LABELS = {"none": "no hint", "chroma": "chroma hint", "subject": "subject hint"}
+KEYING_QUALITY_SLUGS = {"draft": "rough", "standard": "standard", "hero": "best"}
+
+
+def keying_variant(hint, quality="standard"):
+    """Variant id + labels for a keying matte (hint mode + quality).
+
+    Each hint/quality combination writes its own output sequence so trying a different hint or quality never
+    replaces an earlier keying matte. Returns dict: id, hint, quality, quality_label, hint_label, label, layer.
+    """
+    h = str(hint or "none").strip().lower()
+    if h not in KEYING_HINTS:
+        h = "none"
+    q = normalize_quality(quality) or "standard"
+    qs = KEYING_QUALITY_SLUGS[q]
+    ql = QUALITY_LABELS[q]
+    hl = KEYING_HINT_LABELS[h]
+    vid = "%s_%s" % (KEYING_HINT_SLUGS[h], qs)
+    label = "%s \u00b7 %s" % (hl, ql)
+    return {"id": vid, "hint": h, "quality": q, "quality_label": ql, "hint_label": hl,
+            "label": label, "layer": "key_" + vid}
+
+
+def keying_variant_from_id(vid):
+    """Parse a variant id like 'chroma_hint_best' back into keying_variant() metadata (or None)."""
+    s = str(vid or "").strip().lower()
+    for hslug, hint in (("no_hint", "none"), ("chroma_hint", "chroma"), ("subject_hint", "subject")):
+        if s.startswith(hslug + "_"):
+            qslug = s[len(hslug) + 1:]
+            for q, qs in KEYING_QUALITY_SLUGS.items():
+                if qslug == qs:
+                    return keying_variant(hint, q)
+    return None
+
+
 def _safe_label(label, fallback="object"):
     s = re.sub(r"[^a-z0-9]+", "_", str(label or "").lower()).strip("_")
     s = s[:20].strip("_")
@@ -372,18 +409,25 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
         if want_separate:
             warnings.append("Green-screen keying produces one matte; separate per-object outputs are not used.")
             want_separate = False
-        outrel = "out/combined/combined.####.exr"
+        kv = keying_variant(hint, q)
+        vid = kv["id"]
+        outrel = "out/keying/%s/%s.####.exr" % (vid, vid)
+        workrel = "work/green_screen/%s/%s.####.exr" % (vid, vid)
+        combined_label = "Combined (%s)" % kv["label"]
         obj_plan = {
             "id": 0, "label": "green_screen", "category": "green_screen", "confidence": 1.0, "source": "green_screen",
             "mask_rel": mask_rel, "metrics": {}, "pipeline": p, "pipeline_label": pipeline_label(p),
-            "reason": reason, "engine_output_rel": outrel, "work_output_rel": "work/green_screen/green_screen.####.exr",
+            "reason": reason, "engine_output_rel": outrel, "work_output_rel": workrel,
             "safe_label": "green_screen", "uses_ck": True, "green_screen": True, "hint": hint,
+            "keying_variant": vid, "keying_variant_label": kv["label"], "keying_layer": kv["layer"],
             "auto_tune": {"method": "heuristic", "enabled": False, "candidates": []},
         }
         return {
             "ok": True, "version": VERSION, "quality": q, "quality_label": QUALITY_LABELS[q],
             "outputs": {"combined": True, "separate": False}, "frame_count": int(frame_count),
-            "combined_rel": outrel, "green_screen": True, "hint": hint, "objects": [obj_plan],
+            "combined_rel": outrel, "green_screen": True, "hint": hint,
+            "keying_variant": vid, "keying_variant_label": kv["label"], "keying_layer": kv["layer"],
+            "combined_label": combined_label, "objects": [obj_plan],
             "ck_passes": 1 if ck_available else 0, "warnings": warnings, "notes": notes,
         }
 

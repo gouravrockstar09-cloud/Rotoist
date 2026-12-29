@@ -31,6 +31,7 @@ $script:opts = @{
     ReleaseDir = ''; ReleaseBase = ''; RepoZip = ''; RepoUrl = ''
     Full = $false; WithSam3Text = $false; NoModels = $false; SkipCorridorKey = $false
     AcceptLicenses = $false; AcceptCorridorKeyLicense = $false; Verify = $false; NoPause = $false; Help = $false
+    Update = $false; Check = $false; Yes = $false
 }
 
 function Write-Info([string]$m) { Write-Host "[Rotoist] $m" }
@@ -81,6 +82,11 @@ OPTIONS
   -CKBackend <folder>       Existing CorridorKey 2.0 backend (read-only use) or target folder for installation.
   -OfxMode <UserEnv|CommonFiles>  OFX load path (default UserEnv; CommonFiles needs write access).
   -Verify                   Run a full SHA-256 verification of the installed models at the end.
+  -Update                   Update an existing install in place (same as Rotoist-Update.cmd): checks the GitHub main
+                            commit + latest release checksums and updates only what changed, preserving models, cache
+                            and CorridorKey. Use -Check to only report what would change; -Yes skips the confirmation.
+  -Check                    With -Update (or alone): only check/report available updates; change nothing.
+  -Yes                      Non-interactive: accept the update prompt.
   -NoPause                  Do not wait for Enter at the end (scripts/CI).
   -Help                     Show this help and exit.
 
@@ -117,6 +123,7 @@ function Parse-Args {
         'acceptlicenses' = 'AcceptLicenses'; 'acceptmodels' = 'AcceptLicenses'; 'acceptmodellicenses' = 'AcceptLicenses'
         'acceptcorridorkeylicense' = 'AcceptCorridorKeyLicense'; 'acceptck' = 'AcceptCorridorKeyLicense'
         'verify' = 'Verify'; 'nopause' = 'NoPause'; 'help' = 'Help'; 'h' = 'Help'; '?' = 'Help'
+        'update' = 'Update'; 'check' = 'Check'; 'checkonly' = 'Check'; 'yes' = 'Yes'; 'y' = 'Yes'
     }
     $raw = @($script:rawArgs)
     $i = 0
@@ -380,10 +387,9 @@ function Ensure-HelperEnv([string]$ProgramRoot, [string]$py312) {
     $probeRes = Invoke-NativeCapture $refpy @('-c', 'import numpy, PIL, onnxruntime')
     $importOk = ($probeRes.ExitCode -eq 0)
     if ($have -eq $want -and $importOk) {
-        # up to date
-    } elseif ($importOk) {
-        Set-Content -LiteralPath $marker -Value $want -Encoding ASCII
+        # up to date (requirements unchanged and imports work)
     } else {
+        # requirements changed or imports missing: run pip install so changed packages are actually installed
         $pipOk = ((Invoke-NativeCapture $refpy @('-m', 'pip', '--version')).ExitCode -eq 0)
         if (-not $pipOk) {
             Write-Info "bootstrapping pip in helper environment ..."
@@ -719,6 +725,406 @@ function Wait-BeforeExit {
     try { Read-Host "Press Enter to close" | Out-Null } catch { }
 }
 
+
+# =====================================================================================================
+# updater (-Update / -Check)
+# =====================================================================================================
+function Get-UpdateInstallRoot {
+    $cand = ''
+    if ($script:opts.ProgramRoot) { $cand = $script:opts.ProgramRoot }
+    elseif ($script:opts.Dir) { $cand = $script:opts.Dir }
+    elseif ($env:ROTOIST_DIR) { $cand = $env:ROTOIST_DIR }
+    else {
+        $nukeUser = if ($script:opts.NukeUserDir) { $script:opts.NukeUserDir } else { Join-Path $env:USERPROFILE '.nuke' }
+        $cfg = Join-Path (Join-Path $nukeUser 'Rotoist') 'rotoist_config.json'
+        if (Test-Path -LiteralPath $cfg) {
+            try {
+                $j = Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($j.program_root) { $cand = [string]$j.program_root }
+            } catch { }
+        }
+        if (-not $cand) {
+            $local = Join-Path $env:LOCALAPPDATA 'Rotoist'
+            if (Test-Path -LiteralPath $local) { $cand = $local }
+        }
+    }
+    if (-not $cand) { $cand = Join-Path $env:LOCALAPPDATA 'Rotoist' }
+    if (-not [IO.Path]::IsPathRooted($cand)) { $cand = Join-Path (Get-Location).Path $cand }
+    return [IO.Path]::GetFullPath($cand).TrimEnd('\')
+}
+
+function Read-UpdateMarker([string]$path) {
+    if (Test-Path -LiteralPath $path) { return (Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue).Trim() }
+    return ''
+}
+
+function Write-UpdateMarker([string]$path, [string]$value) {
+    $dir = Split-Path -Path $path -Parent
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    Set-Content -LiteralPath $path -Value $value -Encoding ASCII
+}
+
+function Read-UpdateChecksums([string]$path) {
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $path)) { throw "checksums file not found: $path" }
+    foreach ($line in @(Get-Content -LiteralPath $path -Encoding UTF8)) {
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$') { $map[$Matches[2]] = $Matches[1].ToLowerInvariant() }
+    }
+    if ($map.Count -eq 0) { throw "checksums file is empty or invalid: $path" }
+    return $map
+}
+
+function Save-UpdateAsset([string]$name, [string]$localPath, [string]$url, [string]$wantSha, [string]$cacheDir) {
+    $dest = Join-Path $cacheDir $name
+    if ((Test-Path -LiteralPath $dest) -and ((Get-Sha256 $dest) -eq $wantSha)) {
+        Write-Ok "$name already in update cache (sha256 ok)"
+        return $dest
+    }
+    $tmp = "$dest.part"
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    if ($localPath -and (Test-Path -LiteralPath $localPath)) {
+        Write-Info "copying $name from $localPath ..."
+        Copy-Item -LiteralPath $localPath -Destination $tmp -Force
+    } else {
+        if (-not $url) { throw "no download URL for $name" }
+        Invoke-Download $url $tmp "update $name"
+    }
+    $got = Get-Sha256 $tmp
+    if ($got -ne $wantSha) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 mismatch for ${name}: expected $wantSha got $got"
+    }
+    Move-Item -LiteralPath $tmp -Destination $dest -Force
+    Write-Ok "$name sha256 ok ($(Format-Size (Get-Item -LiteralPath $dest).Length))"
+    return $dest
+}
+
+function Copy-UpdateBackup([string]$ProgramRoot, [string]$srcRoot, [string]$backupDir, [string]$direction) {
+    # direction 'backup': copy current files that exist in srcRoot into backupDir
+    # direction 'restore': copy backupDir back over ProgramRoot
+    $skip = @('cache', 'dist', 'third_party', 'release', 'build', 'models')
+    if ($direction -eq 'backup') {
+        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+        foreach ($item in @(Get-ChildItem -LiteralPath $srcRoot -Force)) {
+            $name = $item.Name
+            if ($skip -contains $name) { continue }
+            $dst = Join-Path $backupDir $name
+            $cur = Join-Path $ProgramRoot $name
+            if ($item.PSIsContainer) {
+                if ($name -eq 'tools') {
+                    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+                    foreach ($ch in @(Get-ChildItem -LiteralPath $cur -Force -ErrorAction SilentlyContinue)) {
+                        if ($ch.Name -eq 'refenv') { continue }
+                        $target = Join-Path $dst $ch.Name
+                        if ($ch.PSIsContainer) { Copy-Item -LiteralPath $ch.FullName -Destination $target -Recurse -Force }
+                        else { Copy-Item -LiteralPath $ch.FullName -Destination $target -Force }
+                    }
+                } elseif (Test-Path -LiteralPath $cur) {
+                    Copy-Item -LiteralPath $cur -Destination $dst -Recurse -Force
+                }
+            } elseif (Test-Path -LiteralPath $cur) {
+                Copy-Item -LiteralPath $cur -Destination $dst -Force
+            }
+        }
+        $mm = Join-Path $ProgramRoot 'models\manifest.json'
+        if (Test-Path -LiteralPath $mm) {
+            $dstDir = Join-Path $backupDir 'models'
+            New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+            Copy-Item -LiteralPath $mm -Destination (Join-Path $dstDir 'manifest.json') -Force
+        }
+    } else {
+        if (Test-Path -LiteralPath $backupDir) { Copy-TreeContents $backupDir $ProgramRoot }
+    }
+}
+
+function Invoke-RotoistUpdate {
+    $ProgramRoot = Get-UpdateInstallRoot
+    $checkOnly = [bool]$script:opts.Check
+    $cacheDir = Join-Path $ProgramRoot 'cache\setup'
+    $markersDir = Join-Path $cacheDir 'markers'
+    $srcMarkers = @('nuke\rotoist_simple.py', 'engine\rotoist_analysis.py', 'scripts\install_rotoist.ps1', 'tools\fetch_models.py')
+    $missing = @($srcMarkers | Where-Object { -not (Test-Path -LiteralPath (Join-Path $ProgramRoot $_)) })
+    if ($missing.Count -gt 0) {
+        throw "Rotoist installation not found at $ProgramRoot (missing $($missing[0])). Pass -Dir <folder> or run install.cmd first."
+    }
+    if (Test-Path -LiteralPath (Join-Path $ProgramRoot '.git')) {
+        throw "This is a git checkout ($ProgramRoot). Use git pull and build scripts there instead of the binary updater."
+    }
+
+    $haveCommit = Read-UpdateMarker (Join-Path $markersDir 'repo.commit')
+    $haveBundleSha = Read-UpdateMarker (Join-Path $markersDir 'bundle.sha256')
+    $haveModelsSha = Read-UpdateMarker (Join-Path $markersDir 'models.sha256')
+
+    $latestCommit = ''
+    $tag = ''
+    $repoZipUrl = ''
+    $repoZipLocal = ''
+    $checksums = @{}
+    $assetLocal = @{}
+    $assetUrl = @{}
+    $sourceDl = Join-Path $cacheDir 'updates\Rotoist-source.zip'
+    $sourceDlReady = $false
+
+    $headers = @{ 'User-Agent' = 'Rotoist-Updater'; 'Accept' = 'application/vnd.github+json' }
+    $tmpCs = Join-Path $cacheDir 'updates\checksums.update.txt'
+    $updDir = Join-Path $cacheDir 'updates'
+    if (-not (Test-Path -LiteralPath $updDir)) { New-Item -ItemType Directory -Force -Path $updDir | Out-Null }
+
+    if ($script:opts.ReleaseDir) {
+        $relDir = (Resolve-Path -LiteralPath $script:opts.ReleaseDir).Path.TrimEnd('\')
+        $checksums = Read-UpdateChecksums (Join-Path $relDir 'checksums.txt')
+        $tag = 'local'
+        foreach ($k in @($checksums.Keys)) { $assetLocal[$k] = Join-Path $relDir $k }
+    } elseif ($script:opts.ReleaseBase) {
+        $base = $script:opts.ReleaseBase.TrimEnd('/')
+        Invoke-Download "$base/checksums.txt" $tmpCs 'update checksums.txt'
+        $checksums = Read-UpdateChecksums $tmpCs
+        $tag = 'custom'
+        foreach ($k in @($checksums.Keys)) { $assetUrl[$k] = "$base/$k" }
+    } else {
+        Write-Info "checking GitHub ($($script:RepoSlug), branch $($script:Branch)) ..."
+        $ci = Invoke-RestMethod -Uri "https://api.github.com/repos/$($script:RepoSlug)/commits/$($script:Branch)" -Headers $headers -TimeoutSec 60
+        $latestCommit = [string]$ci.sha
+        $ri = Invoke-RestMethod -Uri "https://api.github.com/repos/$($script:RepoSlug)/releases/latest" -Headers $headers -TimeoutSec 60
+        $tag = [string]$ri.tag_name
+        $csAsset = @($ri.assets | Where-Object { $_.name -eq 'checksums.txt' }) | Select-Object -First 1
+        if (-not $csAsset) { throw "latest GitHub release ($tag) has no checksums.txt asset" }
+        Invoke-Download ([string]$csAsset.browser_download_url) $tmpCs 'update checksums.txt'
+        $checksums = Read-UpdateChecksums $tmpCs
+        foreach ($a in @($ri.assets)) { if ($a.name -and $a.browser_download_url) { $assetUrl[[string]$a.name] = [string]$a.browser_download_url } }
+        if ($script:opts.RepoUrl) { $repoZipUrl = $script:opts.RepoUrl }
+        else { $repoZipUrl = "https://github.com/$($script:RepoSlug)/archive/refs/heads/$($script:Branch).zip" }
+    }
+
+    if ($script:opts.RepoZip) {
+        $src = $script:opts.RepoZip
+        if ($src -match '^https?://') {
+            if (-not $repoZipUrl) { $repoZipUrl = $src }
+            else { $repoZipUrl = $src }
+        } else {
+            if (-not (Test-Path -LiteralPath $src)) { throw "-RepoZip not found: $src" }
+            $repoZipLocal = (Resolve-Path -LiteralPath $src).Path
+            $latestCommit = Get-Sha256 $repoZipLocal
+        }
+    }
+    if (-not $latestCommit) {
+        if ($repoZipLocal) { $latestCommit = Get-Sha256 $repoZipLocal }
+        elseif ($repoZipUrl) {
+            Invoke-Download $repoZipUrl $sourceDl 'Rotoist source archive'
+            $sourceDlReady = $true
+            $latestCommit = Get-Sha256 $sourceDl
+        } else { throw "cannot determine latest source revision" }
+    }
+
+    $bundleName = ''
+    foreach ($n in @($checksums.Keys)) { if ($n -like '*-ofx-bundle.zip') { $bundleName = $n; break } }
+    $modelsName = ''
+    foreach ($n in @($checksums.Keys)) { if ($n -like '*-models-exported.zip') { $modelsName = $n; break } }
+    if (-not $bundleName) { throw "release checksums.txt has no *-ofx-bundle.zip entry" }
+    $bundleSha = [string]$checksums[$bundleName]
+    $modelsSha = if ($modelsName -and $checksums.ContainsKey($modelsName)) { [string]$checksums[$modelsName] } else { '' }
+
+    $markersOk = $true
+    foreach ($rel in @('nuke\rotoist_simple.py', 'scripts\install_rotoist.ps1', 'models\manifest.json', 'tools\fetch_models.py')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $ProgramRoot $rel))) { $markersOk = $false }
+    }
+    $srcChanged = ($haveCommit -ne $latestCommit) -or (-not $markersOk)
+    $bundleChanged = ($haveBundleSha -ne $bundleSha)
+    $modelsInstalled = (Test-Path -LiteralPath (Join-Path $ProgramRoot 'models\manifest.json')) -and (
+        (Test-Path -LiteralPath (Join-Path $ProgramRoot 'models\vitmatte')) -or (Test-Path -LiteralPath (Join-Path $ProgramRoot 'models\sam31')))
+
+    $short = { param($x) if ($x -and $x.Length -gt 12) { $x.Substring(0, 12) } else { $x } }
+    Write-Host ""
+    Write-Host "  Rotoist Update" -ForegroundColor White
+    Write-Info "install folder : $ProgramRoot"
+    Write-Info "installed      : commit $(if ($haveCommit) { & $short $haveCommit } else { '(unknown)' }), bundle $(if ($haveBundleSha) { & $short $haveBundleSha } else { '(unknown)' })"
+    Write-Info "latest         : commit $(& $short $latestCommit), release $tag, bundle $(& $short $bundleSha)"
+    if (-not $srcChanged -and -not $bundleChanged) {
+        Write-Ok "Rotoist is up to date."
+        return 0
+    }
+    Write-Host "[Rotoist] Updates available:" -ForegroundColor Yellow
+    if ($srcChanged) { Write-Host "  - source/scripts/docs (commit $(& $short $latestCommit))" }
+    $bundleAsset = if ($assetLocal.ContainsKey($bundleName)) { $assetLocal[$bundleName] } else { $null }
+    $bundleSize = $null
+    if ($bundleAsset -and (Test-Path -LiteralPath $bundleAsset)) { $bundleSize = (Get-Item -LiteralPath $bundleAsset).Length }
+    Write-Host "  - engine bundle $bundleName$(if ($bundleSize) { ' (' + (Format-Size $bundleSize) + ')' } else { '' })"
+    Write-Info "models         : $(if ($modelsInstalled) { 'installed - updated only if the manifest changed' } else { 'not installed (skipped)' })"
+    if ($checkOnly) { return 0 }
+
+    if (-not $script:opts.Yes) {
+        if ([Console]::IsInputRedirected) { throw "Update confirmation required in a non-interactive session: re-run with -Yes." }
+        $ans = Read-Host "Update now? [Y/n]"
+        if ($ans -and -not ([string]$ans).Trim().ToLowerInvariant().StartsWith('y')) { Write-Info "update cancelled"; return 0 }
+    }
+    $nukes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^Nuke' })
+    if ($nukes.Count -gt 0) { throw "Close Nuke 17.1 before updating ($($nukes[0].ProcessName) is running)." }
+
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $backupDir = Join-Path $cacheDir "updates\backup_$stamp"
+    $stageDir = Join-Path $cacheDir "updates\stage_$stamp"
+    $transcript = $false
+    try { Start-Transcript -LiteralPath (Join-Path $cacheDir 'update.log') -Append | Out-Null; $transcript = $true } catch { }
+    $oldManifestSha = ''
+    $oldModelsManifest = Join-Path $ProgramRoot 'models\manifest.json'
+    if (Test-Path -LiteralPath $oldModelsManifest) { $oldManifestSha = Get-Sha256 $oldModelsManifest }
+    $srcExtract = $null
+    $addedSourceFiles = New-Object System.Collections.Generic.List[string]
+    $bundleBackup = ''
+    $liveBundle = Join-Path $ProgramRoot 'dist\ofx\Rotoist.ofx.bundle'
+    $success = $false
+    $newManifestSha = $oldManifestSha
+    try {
+        Write-Step "Updating Rotoist ($tag)"
+        if ($srcChanged) {
+            Write-Step "1/4 Source files"
+            if ($repoZipLocal) { $srcZipPath = $repoZipLocal }
+            elseif ($sourceDlReady) { $srcZipPath = $sourceDl }
+            elseif ($repoZipUrl) {
+                Invoke-Download $repoZipUrl $sourceDl 'Rotoist source archive'
+                $srcZipPath = $sourceDl
+            } else { throw "no source archive available" }
+            $srcExtract = Join-Path $stageDir 'src'
+            if (Test-Path -LiteralPath $srcExtract) { Remove-Item -LiteralPath $srcExtract -Recurse -Force }
+            Expand-Zip $srcZipPath $srcExtract 'Rotoist source archive'
+            $top = @(Get-ChildItem -LiteralPath $srcExtract -Directory -ErrorAction SilentlyContinue) | Select-Object -First 1
+            if (-not $top) { throw "source archive has no top-level folder" }
+            foreach ($rel in $srcMarkers) {
+                if (-not (Test-Path -LiteralPath (Join-Path $top.FullName $rel))) { throw "source archive is incomplete (missing $rel)" }
+            }
+            Copy-UpdateBackup $ProgramRoot $top.FullName $backupDir 'backup'
+            foreach ($nf in @(Get-ChildItem -LiteralPath $top.FullName -Recurse -File -Force)) {
+                $rel = $nf.FullName.Substring($top.FullName.Length).TrimStart('\')
+                $targetFile = Join-Path $ProgramRoot $rel
+                if (-not (Test-Path -LiteralPath $targetFile)) { $addedSourceFiles.Add($targetFile) }
+            }
+            Copy-TreeContents $top.FullName $ProgramRoot
+            Write-Ok "source files updated"
+            $newModelsManifest = Join-Path $ProgramRoot 'models\manifest.json'
+            if (Test-Path -LiteralPath $newModelsManifest) { $newManifestSha = Get-Sha256 $newModelsManifest }
+            # python requirements: only touch pip when requirements-runtime.txt changed
+            $refpy = Join-Path $ProgramRoot 'tools\refenv\Scripts\python.exe'
+            $req = Join-Path $ProgramRoot 'tools\requirements-runtime.txt'
+            if ((Test-Path -LiteralPath $refpy) -and (Test-Path -LiteralPath $req)) {
+                $reqMarker = Join-Path $ProgramRoot 'tools\refenv\.rotoist-runtime.sha256'
+                $wantReq = Get-Sha256 $req
+                $haveReq = Read-UpdateMarker $reqMarker
+                if ($wantReq -ne $haveReq) {
+                    Write-Info "installing updated helper packages ..."
+                    $rc = Invoke-NativeLive $refpy @('-m', 'pip', 'install', '--disable-pip-version-check', '-r', $req)
+                    if ($rc -ne 0) { throw "pip install failed for updated requirements (exit $rc)" }
+                    Set-Content -LiteralPath $reqMarker -Value $wantReq -Encoding ASCII
+                }
+            }
+        }
+
+        if ($bundleChanged) {
+            Write-Step "2/4 Engine bundle"
+            $localB = if ($assetLocal.ContainsKey($bundleName)) { $assetLocal[$bundleName] } else { '' }
+            $urlB = if ($assetUrl.ContainsKey($bundleName)) { $assetUrl[$bundleName] } else { '' }
+            $bundleZip = Save-UpdateAsset $bundleName $localB $urlB $bundleSha $cacheDir
+            $bundleStage = Join-Path $stageDir 'bundle'
+            if (Test-Path -LiteralPath $bundleStage) { Remove-Item -LiteralPath $bundleStage -Recurse -Force }
+            Expand-Zip $bundleZip $bundleStage "engine bundle ($bundleName)"
+            $stageBundle = Join-Path $bundleStage 'dist\ofx\Rotoist.ofx.bundle'
+            if (-not (Test-Path -LiteralPath (Join-Path $stageBundle 'Contents\Win64\Rotoist.ofx'))) { throw "engine bundle archive is invalid (Rotoist.ofx missing)" }
+            if (-not (Test-Path -LiteralPath (Join-Path $stageBundle 'Contents\Win64\rotoist_cli.exe'))) { throw "engine bundle archive is invalid (rotoist_cli.exe missing)" }
+            New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+            if (Test-Path -LiteralPath $liveBundle) {
+                $bundleBackup = Join-Path $backupDir 'Rotoist.ofx.bundle'
+                if (Test-Path -LiteralPath $bundleBackup) { Remove-Item -LiteralPath $bundleBackup -Recurse -Force }
+                Move-Item -LiteralPath $liveBundle -Destination $bundleBackup
+            }
+            $destOfx = Split-Path -Path $liveBundle -Parent
+            if (-not (Test-Path -LiteralPath $destOfx)) { New-Item -ItemType Directory -Force -Path $destOfx | Out-Null }
+            Move-Item -LiteralPath $stageBundle -Destination $liveBundle
+            Write-Ok "engine bundle updated ($bundleName)"
+        }
+
+        if ($modelsInstalled) {
+            Write-Step "3/4 Models"
+            $recordsOk = Test-ModelRecords $ProgramRoot @('vitmatte', 'birefnet', 'classifier')
+            $modelsChanged = $false
+            if ($srcChanged -and ($oldManifestSha -ne $newManifestSha)) { $modelsChanged = $true }
+            if (-not $recordsOk) { $modelsChanged = $true }
+            if ($haveModelsSha -and $modelsSha -and ($haveModelsSha -ne $modelsSha)) { $modelsChanged = $true }
+            if ($modelsChanged) {
+                if ($modelsName -and $modelsSha) {
+                    $localM = if ($assetLocal.ContainsKey($modelsName)) { $assetLocal[$modelsName] } else { '' }
+                    $urlM = if ($assetUrl.ContainsKey($modelsName)) { $assetUrl[$modelsName] } else { '' }
+                    $modelsZip = Save-UpdateAsset $modelsName $localM $urlM $modelsSha $cacheDir
+                    Expand-Zip $modelsZip $ProgramRoot "exported models ($modelsName)"
+                    if (-not (Test-ModelRecords $ProgramRoot @('vitmatte', 'birefnet', 'classifier'))) { throw "exported models extraction failed (records missing/wrong size)" }
+                } elseif (-not $recordsOk) {
+                    throw "exported model files are missing and the release has no models archive"
+                }
+                $refpy = Join-Path $ProgramRoot 'tools\refenv\Scripts\python.exe'
+                if (Test-Path -LiteralPath $refpy) {
+                    if (-not (Test-SamSetReady $refpy $ProgramRoot 'sam31')) {
+                        Write-Info "fetching SAM 3.1 ONNX models ..."
+                        Invoke-FetchModels $refpy $ProgramRoot @('--download', '--files', 'all', '--set', 'sam31')
+                    }
+                }
+                Copy-ModelLicenses $ProgramRoot
+                Write-Ok "models updated"
+            } else {
+                Write-Ok "models already up to date"
+                Copy-ModelLicenses $ProgramRoot
+            }
+        } else {
+            Write-Info "models not installed - skipped"
+        }
+
+        Write-Step "4/4 Nuke loader + doctor"
+        Invoke-InstallRotoist $ProgramRoot $script:opts.OfxMode $script:opts.NukeUserDir '' $false
+        $nukeDir = Find-NukeDir $script:opts.NukeDir
+        if ($modelsInstalled -and $nukeDir) {
+            $cliOk = Test-RotoistCli $ProgramRoot $nukeDir
+            if (-not $cliOk) { throw "rotoist_cli doctor failed after update" }
+            Write-Ok "rotoist_cli doctor PASS"
+        } elseif (-not $modelsInstalled) {
+            Write-Warn "models are not installed - skipped strict CLI doctor"
+        }
+
+        Write-UpdateMarker (Join-Path $markersDir 'repo.commit') $latestCommit
+        Write-UpdateMarker (Join-Path $markersDir 'bundle.sha256') $bundleSha
+        if ($modelsInstalled -and $modelsSha) { Write-UpdateMarker (Join-Path $markersDir 'models.sha256') $modelsSha }
+        if ($tag -and $tag -notin @('local', 'custom')) {
+            Write-UpdateMarker (Join-Path $markersDir 'bundle.version') ($tag -replace '^v', '')
+        }
+        $success = $true
+        Write-Host ""
+        Write-Host "[Rotoist] ============================================================" -ForegroundColor Green
+        Write-Host "[Rotoist]  Rotoist updated ($tag / commit $(& $short $latestCommit))" -ForegroundColor Green
+        Write-Host "[Rotoist] ============================================================" -ForegroundColor Green
+        Write-Info "install folder : $ProgramRoot"
+        Write-Info "restart Nuke 17.1 to load the updated loader and engine bundle."
+        Write-Info "update log     : $(Join-Path $cacheDir 'update.log')"
+        return 0
+    } catch {
+        Write-Err $_.Exception.Message
+        if ($_.ScriptStackTrace) { Write-Host ("[Rotoist]   at " + ($_.ScriptStackTrace -split "`n" | Select-Object -First 1)) -ForegroundColor DarkGray }
+        Write-Warn "rolling back update ..."
+        try {
+            if ($srcChanged -and (Test-Path -LiteralPath $backupDir)) { Copy-UpdateBackup $ProgramRoot '' $backupDir 'restore' }
+            foreach ($af in @($addedSourceFiles)) {
+                if ($af -and (Test-Path -LiteralPath $af)) { Remove-Item -LiteralPath $af -Force -ErrorAction SilentlyContinue }
+            }
+            if ($bundleChanged -and $bundleBackup -and (Test-Path -LiteralPath $bundleBackup)) {
+                if (Test-Path -LiteralPath $liveBundle) { Remove-Item -LiteralPath $liveBundle -Recurse -Force -ErrorAction SilentlyContinue }
+                Move-Item -LiteralPath $bundleBackup -Destination $liveBundle -ErrorAction SilentlyContinue
+            }
+        } catch { Write-Warn "rollback incomplete: $($_.Exception.Message)" }
+        return 1
+    } finally {
+        if ($success) {
+            if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($transcript) { try { Stop-Transcript | Out-Null } catch { } }
+    }
+}
+
 # =====================================================================================================
 # main
 # =====================================================================================================
@@ -729,6 +1135,11 @@ $ProgramRoot = ''
 try {
     Parse-Args
     if ($script:opts.Help) { Show-Usage; exit 0 }
+    if ($script:opts.Update -or $script:opts.Check) {
+        $updateRc = Invoke-RotoistUpdate
+        if (-not $script:opts.NoPause -and -not $script:opts.Check) { Wait-BeforeExit }
+        exit $updateRc
+    }
     if ($script:opts.Full) { $script:opts.WithSam3Text = $true }
     if ($script:opts.OfxMode) {
         if ($script:opts.OfxMode.ToLowerInvariant() -eq 'userenv') { $script:opts.OfxMode = 'UserEnv' }
@@ -821,17 +1232,34 @@ try {
     $bundleDir = Join-Path $ProgramRoot 'dist\ofx\Rotoist.ofx.bundle'
     $bundleExe = Join-Path $bundleDir 'Contents\Win64\Rotoist.ofx'
     $bundleMarker = Join-Path $markersDir 'bundle.version'
+    $bundleShaMarker = Join-Path $markersDir 'bundle.sha256'
     $bundleHave = if (Test-Path -LiteralPath $bundleMarker) { (Get-Content -LiteralPath $bundleMarker -Raw -ErrorAction SilentlyContinue).Trim() } else { '' }
-    if ((Test-Path -LiteralPath $bundleExe) -and ($bundleHave -eq $script:Version)) {
+    $bundleHaveSha = if (Test-Path -LiteralPath $bundleShaMarker) { (Get-Content -LiteralPath $bundleShaMarker -Raw -ErrorAction SilentlyContinue).Trim() } else { '' }
+    $bundleWantSha = ''
+    $checksums = $null
+    try {
+        $checksums = Get-Checksums $cacheDir
+        if ($checksums.ContainsKey($script:AssetOfx)) { $bundleWantSha = [string]$checksums[$script:AssetOfx] }
+    } catch {
+        if (-not (Test-Path -LiteralPath $bundleExe)) { throw }
+    }
+    $bundleUpToDate = $false
+    if (Test-Path -LiteralPath $bundleExe) {
+        if ($bundleWantSha -and $bundleHaveSha -and ($bundleHaveSha -eq $bundleWantSha)) { $bundleUpToDate = $true }
+        elseif ((-not $bundleWantSha) -and ($bundleHave -eq $script:Version)) { $bundleUpToDate = $true }
+    }
+    if ($bundleUpToDate) {
         Write-Ok "engine bundle $($script:Version) already installed"
     } else {
-        $checksums = Get-Checksums $cacheDir
+        if (-not $checksums) { $checksums = Get-Checksums $cacheDir }
         $ofxZip = Get-ReleaseAsset $script:AssetOfx $checksums $cacheDir
         Expand-Zip $ofxZip $ProgramRoot "engine bundle ($($script:AssetOfx))"
         if (-not (Test-Path -LiteralPath $bundleExe)) { throw "engine bundle extraction failed: $bundleExe missing" }
         $cliInBundle = Join-Path $bundleDir 'Contents\Win64\rotoist_cli.exe'
         if (-not (Test-Path -LiteralPath $cliInBundle)) { Write-Warn "rotoist_cli.exe not present in the bundle (keying range scan may fall back to the build folder)" }
         Set-Content -LiteralPath $bundleMarker -Value $script:Version -Encoding ASCII
+        $newSha = if ($bundleWantSha) { $bundleWantSha } else { Get-Sha256 $ofxZip }
+        Set-Content -LiteralPath $bundleShaMarker -Value $newSha -Encoding ASCII
         Write-Ok "engine bundle $($script:Version) installed: $bundleDir"
     }
 

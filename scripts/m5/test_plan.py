@@ -78,7 +78,23 @@ def main():
 
     p = P.plan(sel([], combined=True, separate=True, gs=True), "standard", ck_available=True, frame_count=8)
     o = p["objects"][0]
-    check("P12 green screen -> CorridorKey no hint, combined only", p["ok"] and o["green_screen"] and o["pipeline"]["prompt"] == "none" and o["pipeline"]["refiner"] == "corridorkey" and p["outputs"] == {"combined": True, "separate": False} and o["engine_output_rel"] == "out/combined/combined.####.exr", o["reason"])
+    check("P12 green screen -> CorridorKey no hint, combined only (variant path no_hint_standard)",
+          p["ok"] and o["green_screen"] and o["pipeline"]["prompt"] == "none" and o["pipeline"]["refiner"] == "corridorkey"
+          and p["outputs"] == {"combined": True, "separate": False}
+          and p.get("keying_variant") == "no_hint_standard"
+          and o["engine_output_rel"] == "out/keying/no_hint_standard/no_hint_standard.####.exr"
+          and o.get("keying_layer") == "key_no_hint_standard", o["reason"])
+    kv_ids = []
+    for h in ("none", "chroma", "subject"):
+        for qy in ("draft", "standard", "hero"):
+            k1 = P.keying_variant(h, qy)
+            k2 = P.keying_variant_from_id(k1["id"])
+            kv_ids.append((k1["id"], k1["layer"], bool(k2 and k2["id"] == k1["id"])))
+    check("P12b keying variant ids/layers are unique per hint+quality and parse round-trip",
+          len(set(x[0] for x in kv_ids)) == 9 and all(x[2] for x in kv_ids)
+          and any(x[0] == "chroma_hint_best" and x[1] == "key_chroma_hint_best" for x in kv_ids)
+          and any(x[0] == "subject_hint_rough" and x[1] == "key_subject_hint_rough" for x in kv_ids),
+          str([x[0] for x in kv_ids]))
     p = P.plan(sel([], gs=True), "draft", ck_available=True, frame_count=4)
     check("P13 green screen Draft still CorridorKey no hint", p["objects"][0]["pipeline"]["refiner"] == "corridorkey" and p["ck_passes"] == 1, p["objects"][0]["pipeline_label"])
 

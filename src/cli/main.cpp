@@ -11,6 +11,7 @@
 #include "ocio.h"
 #include "chroma.h"
 #include <OpenImageIO/imageio.h>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
@@ -77,6 +78,8 @@ static void usage() {
         "  scan-chroma --sequence <dir|pattern> [--first N --last N --step N] [--hint-out <pattern>]\n"
         "                                 per-frame blue/green chroma screen scan + suggested keying range (JSON);\n"
         "                                 --hint-out writes the auto-chroma foreground hint frames (EXR/PNG)\n"
+        "  pack-aov --output <pattern> --first N --last N --layer <name>=<matte pattern> [--layer ...] [--bits 16|32]\n"
+        "                                 merge matte sequences into one multi-layer EXR AOV bundle (RGBA per layer)\n"
         "  tokenize \"text\" ...            print CLIP-BPE token ids (context 32) - debug/parity\n"
         "  run --input <dir|pattern> --output <dir|pattern> [--first N --last N --step N]\n"
         "      prompts : --text \"person, red car\" [--text-threshold 0.5] [--text-index 0]\n"
@@ -314,6 +317,46 @@ static int cmdScanChroma(const std::map<std::string, std::vector<std::string>>& 
            << ", \"candidate_coverage\": " << r.ci.candidateCoverage
            << ", \"confidence\": " << r.ci.confidence << ", \"border\": " << r.ci.borderFraction << "}";
     }
+    js << "]}";
+    std::cout << js.str() << "\n";
+    return 0;
+}
+
+// ------------------------------------------------------------------ pack-aov (multi-layer matte bundle)
+static int cmdPackAov(const std::map<std::string, std::vector<std::string>>& o, const std::vector<std::string>& pos) {
+    (void)pos;
+    const std::string outPat = opt1(o, "output");
+    if (outPat.empty()) throw std::runtime_error("pack-aov: --output <pattern> is required");
+    if (!o.count("first") || !o.count("last")) throw std::runtime_error("pack-aov: --first and --last are required");
+    const int first = opti(o, "first", 0), last = opti(o, "last", -1);
+    auto it = o.find("layer");
+    if (it == o.end() || it->second.empty()) throw std::runtime_error("pack-aov: at least one --layer <name>=<pattern> is required");
+    std::vector<AovLayerInput> layers;
+    std::vector<std::string> names;
+    for (const auto& spec : it->second) {
+        const auto eq = spec.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size())
+            throw std::runtime_error("pack-aov: invalid --layer (expected name=pattern): " + spec);
+        AovLayerInput ly;
+        ly.name = spec.substr(0, eq);
+        ly.pattern = spec.substr(eq + 1);
+        for (char c : ly.name) {
+            if (!(std::isalnum((unsigned char)c) || c == '_'))
+                throw std::runtime_error("pack-aov: invalid layer name '" + ly.name + "' (use A-Z a-z 0-9 _)");
+        }
+        for (const auto& prev : names) if (prev == ly.name) throw std::runtime_error("pack-aov: duplicate layer name: " + ly.name);
+        names.push_back(ly.name);
+        layers.push_back(ly);
+    }
+    WriteOptions wo;
+    wo.bits = opti(o, "bits", 16);
+    wo.exr_compression = "zip";
+    AovBundleResult r = writeAovBundle(outPat, layers, first, last, wo);
+    auto esc = [](const std::string& s) { std::string q; for (char c : s) { if (c == '"' || c == '\\') q += '\\'; q += c; } return q; };
+    std::ostringstream js;
+    js << "{\"ok\": true, \"output\": \"" << esc(outPat) << "\", \"width\": " << r.width << ", \"height\": " << r.height
+       << ", \"first\": " << first << ", \"last\": " << last << ", \"frames\": " << r.frames << ", \"layers\": [";
+    for (size_t i = 0; i < r.layers.size(); ++i) js << (i ? ", " : "") << "\"" << esc(r.layers[i]) << "\"";
     js << "]}";
     std::cout << js.str() << "\n";
     return 0;
@@ -594,6 +637,7 @@ int main(int argc, char** argv) {
         if (cmd == "format-test") return cmdFormatTest(o);
         if (cmd == "combine-mattes") return cmdCombine(o, pos);
         if (cmd == "scan-chroma") return cmdScanChroma(o, pos);
+        if (cmd == "pack-aov") return cmdPackAov(o, pos);
         if (cmd == "ocio") return cmdOcio(o, pos);
         if (cmd == "tokenize") return cmdTokenize(o, pos);
         if (cmd == "run") return cmdRun(o);

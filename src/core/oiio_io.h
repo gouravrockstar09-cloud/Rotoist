@@ -28,6 +28,12 @@ struct WriteOptions {
 void writeMatte(const std::string& path, const ImageF& src, const std::vector<float>& alpha, const WriteOptions& opt = {});
 // generic single-channel image (mask / debug EXR/PNG)
 void writeGray(const std::string& path, int w, int h, const std::vector<float>& data, const WriteOptions& opt = {});
+
+// multi-layer matte AOV bundle: one RGBA layer per input (matte replicated into R/G/B/A, named "<layer>.R/G/B/A")
+struct AovLayerInput { std::string name; std::string pattern; };
+struct AovBundleResult { int width = 0; int height = 0; int frames = 0; std::vector<std::string> layers; };
+AovBundleResult writeAovBundle(const std::string& outPattern, const std::vector<AovLayerInput>& layers,
+                               int first, int last, const WriteOptions& opt = {});
 // write a 3-channel RGB image (EXR half by default / float for bits=32, channel names R,G,B keep cv2 BGR order)
 void writeRgbImage(const std::string& path, int w, int h, const std::vector<float>& rgb, const WriteOptions& opt = {});
 // RGBA cutout (RGB + alpha). rgb = 3ch interleaved in the output encoding (scene-linear for EXR, display sRGB for

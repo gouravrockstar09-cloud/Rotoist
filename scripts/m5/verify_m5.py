@@ -134,7 +134,7 @@ def main():
         gt = gt_alpha(2048, 1080, 8, f)
         a = gray(VER / ("t5_ck_char/out/combined/combined.%04d.exr" % f), "A", "t5ck%d" % f)
         iou, sad = iou_sad(a, gt); gt_ious.append(iou); gt_sads.append(sad)
-        b = gray(VER / ("t5_green/out/combined/combined.%04d.exr" % f), "A", "t5gs%d" % f)
+        b = gray(VER / ("t5_green/out/keying/no_hint_standard/no_hint_standard.%04d.exr" % f), "A", "t5gs%d" % f)
         iou2, sad2 = iou_sad(b, gt); gs_ious.append(iou2); gs_sads.append(sad2)
     check("V8 Standard character ViTMatte -> CorridorKey matte vs analytic GT", len(gt_ious) == 2 and min(gt_ious) > 0.90,
           "IoU %s mean %.4f · SAD mean %.4f" % (["%.4f" % x for x in gt_ious], np.mean(gt_ious), np.mean(gt_sads)))

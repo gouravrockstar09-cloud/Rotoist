@@ -213,7 +213,11 @@ def finish_run():
         reads = sorted(n.name() for n in nuke.root().nodes()
                        if n.name().startswith("Read_RotoistGui_") and rotoist_simple._is_our_reader(n))
         bds = [n.name() for n in nuke.root().nodes() if n.name() == "Rotoist_cache_RotoistGui"]
-        check("GUI4 cache-backed root-level reader groups + backdrop created after GUI run", len(reads) == 2 and len(bds) == 1, "%s | %s" % (reads, bds))
+        rdg = nuke.root().node("Read_RotoistGui_Mattes")
+        rl = nuke.layers(rdg) if rdg is not None else []
+        check("GUI4 cache-backed root-level AOV reader group (combined + object layers) + backdrop created after GUI run",
+              reads == ["Read_RotoistGui_Mattes"] and len(bds) == 1 and "combined" in rl and "obj01_minibus" in rl,
+              "%s | %s layers=%s" % (reads, bds, rl))
     except Exception:
         log("finish_run EXC\n" + traceback.format_exc())
         check("GUI finish_run exception", False, traceback.format_exc().splitlines()[-1][:140])

@@ -327,6 +327,80 @@ void writeRgbImage(const std::string& path, int w, int h, const std::vector<floa
     out->close();
 }
 
+AovBundleResult writeAovBundle(const std::string& outPattern, const std::vector<AovLayerInput>& layers,
+                               int first, int last, const WriteOptions& opt) {
+    if (layers.empty()) throw std::runtime_error("writeAovBundle: no layers");
+    if (last < first) throw std::runtime_error("writeAovBundle: empty frame range");
+    AovBundleResult res;
+    const int L = (int)layers.size();
+    for (const auto& ly : layers) {
+        if (ly.name.empty() || ly.pattern.empty()) throw std::runtime_error("writeAovBundle: empty layer name/pattern");
+        res.layers.push_back(ly.name);
+    }
+    // locate first existing layer frame for dimensions + full-frame metadata
+    ImageF meta; bool haveMeta = false;
+    for (int f = first; f <= last && !haveMeta; ++f) {
+        for (const auto& ly : layers) {
+            const std::string p = formatOutPath(ly.pattern, f);
+            if (!fs::exists(p)) continue;
+            int w = 0, h = 0;
+            (void)readGrayRaw(p, &w, &h);
+            meta = readImageInfo(p);
+            meta.w = w; meta.h = h;
+            haveMeta = true;
+            break;
+        }
+    }
+    if (!haveMeta) throw std::runtime_error("writeAovBundle: no input matte frames found for layers");
+    const int w = meta.w, h = meta.h;
+    res.width = w; res.height = h; res.frames = last - first + 1;
+    const int nch = L * 4;
+    const bool halfF = (opt.bits != 32);
+    for (int f = first; f <= last; ++f) {
+        std::vector<float> buf((size_t)w * h * nch, 0.0f);
+        for (int k = 0; k < L; ++k) {
+            const std::string p = formatOutPath(layers[(size_t)k].pattern, f);
+            if (!fs::exists(p)) continue;
+            int lw = 0, lh = 0;
+            std::vector<float> a = readGrayRaw(p, &lw, &lh);
+            if (lw != w || lh != h)
+                throw std::runtime_error("writeAovBundle: layer " + layers[(size_t)k].name + " frame " + std::to_string(f) +
+                                         " size mismatch (" + std::to_string(lw) + "x" + std::to_string(lh) + " vs " +
+                                         std::to_string(w) + "x" + std::to_string(h) + ")");
+            for (size_t i = 0; i < (size_t)w * h; ++i) {
+                float v = std::min(1.0f, std::max(0.0f, a[i]));
+                size_t base = i * (size_t)nch + (size_t)k * 4;
+                buf[base + 0] = v; buf[base + 1] = v; buf[base + 2] = v; buf[base + 3] = v;
+            }
+        }
+        const std::string outPath = formatOutPath(outPattern, f);
+        fs::path op(outPath);
+        if (op.has_parent_path()) fs::create_directories(op.parent_path());
+        OIIO::ImageSpec spec(w, h, nch, halfF ? OIIO::TypeDesc::HALF : OIIO::TypeDesc::FLOAT);
+        spec.x = 0; spec.y = 0; spec.width = w; spec.height = h;
+        spec.full_x = 0; spec.full_y = 0; spec.full_width = w; spec.full_height = h;
+        spec.attribute("pixelAspectRatio", meta.pixel_aspect > 0 ? meta.pixel_aspect : 1.0f);
+        spec.attribute("compression", opt.exr_compression.empty() ? "zip" : opt.exr_compression);
+        spec.channelnames.clear();
+        for (const auto& ly : layers) {
+            spec.channelnames.push_back(ly.name + ".R");
+            spec.channelnames.push_back(ly.name + ".G");
+            spec.channelnames.push_back(ly.name + ".B");
+            spec.channelnames.push_back(ly.name + ".A");
+        }
+        auto out = OIIO::ImageOutput::create(outPath);
+        if (!out) throw std::runtime_error("writeAovBundle: no OIIO writer for " + outPath + " (" + OIIO::geterror() + ")");
+        std::string err;
+        if (!out->open(outPath, spec)) { err = out->geterror(); throw std::runtime_error("cannot open output " + outPath + ": " + err); }
+        if (!out->write_image(OIIO::TypeDesc::FLOAT, buf.data())) {
+            err = out->geterror(); out->close();
+            throw std::runtime_error("writeAovBundle failed " + outPath + ": " + err);
+        }
+        out->close();
+    }
+    return res;
+}
+
 void writeCutout(const std::string& path, const ImageF& meta, const std::vector<float>& rgb, const std::vector<float>& alpha, const WriteOptions& opt) {
     const int w = meta.w, h = meta.h;
     if (rgb.size() != (size_t)w * h * 3) throw std::runtime_error("writeCutout: rgb size mismatch");

@@ -10,8 +10,8 @@ mattes you need (**Combined**, **Separate per object**, or **both**). You only c
 a few frames when useful (Standard targeted, Best broader) — using ViTMatte, hair pass, BiRefNet guide, guided filter,
 CorridorKey temporal refinement or green-screen keying, and writes only the requested mattes into the cache folder.
 There are no manual fine-tune settings. An embedded **Progress** tab in the node properties shows live progress (Cancel,
-resume, keeps the last done/error/cancelled state); the node previews a cached matte and **Create Reads** builds
-display-ready reader nodes beside it.
+resume, keeps the last done/error/cancelled state); the node previews a cached matte and **Create Reads** builds a
+display-ready multi-layer AOV reader (`Read_<node>_Mattes`; Shuffle any available matte) beside it.
 
 - Program root: `C:\Rotoist`
 - Nuke command: **`Nodes ▸ Rotoist ▸ Rotoist`** (creates the simple Group node)
@@ -46,6 +46,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Rotoist\scripts\install_r
 ... install_rotoist.ps1 -WithSam3Text      # also include the optional legacy SAM 3 text set
 ... install_rotoist.ps1 -OfxMode CommonFiles  # copy bundle to Common Files OFX (elevated)
 ... install_rotoist.ps1 -CKBackend D:\CK\CorridorKey2.0
+
+# update an existing standalone install in place (checks GitHub; -Check only reports; close Nuke first)
+.\Rotoist-Update.cmd
+.\Rotoist-Update.cmd -Check
 
 # uninstall (keeps cache unless -RemoveCache)
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Rotoist\scripts\uninstall_rotoist.ps1 [-RemoveCache]
@@ -94,7 +98,7 @@ What the installer writes (and nothing else):
 | `Run Rotoist` | resumes or renders the connected plate range into `<cache>/plate`, auto-selects presets (probe for Standard/Best), runs the chosen per-object engine jobs, creates the combined union, writes only requested outputs, refreshes cache Reads. |
 | `Cancel` | cancels the running job (partial cached frames are kept and resumed on the next Run). |
 | `start fresh` | optional checkbox (default off): ignore cached plate / engine frames and bake from scratch. |
-| `Create Reads` | creates/updates/reloads display-ready `Read_<node>_<matte>` reader nodes (Read → Matte_rgba RGB=A → Output) + `Rotoist_cache_<node>` backdrop beside the node at root. Repeatable (deleted readers are recreated), works whenever baked mattes exist; clicking connects the primary reader to the active Viewer. Also refreshed automatically after a successful Run. |
+| `Create Reads` | creates/updates/reloads one multi-layer AOV reader Group `Read_<node>_Mattes` (`work/aov/mattes.####.exr`: every available matte as an RGBA layer - keying hint/quality variants or Combined + per-object mattes; default layer shown as RGB=A via Shuffle, all layers available for Nuke Shuffle) + `Rotoist_cache_<node>` backdrop beside the node at root. Repeatable (deleted readers are recreated), works whenever baked mattes exist; clicking connects the reader to the active Viewer. Also refreshed automatically after a successful Run. |
 | `status` | live multi-line progress (bar, phase, object, stage, elapsed/ETA) while running; final `done: …`, `error: …` or `cancelled`. |
 | `frame range` | `first` / `last` + `from input` (connected plate range) and `in/out` (Viewer timeline in/out). Default on creation: connected input range, else root range. |
 | `Progress` tab | embedded monitor (next to **How to use**, replaces the old floating window): bar %, phase, object rows, elapsed/ETA, Cancel, Open cache / Open logs / Open in Viewer; keeps the last done/error/cancelled state. |
@@ -280,9 +284,11 @@ Only the cache folder is needed; Rotoist creates:
   work/
     engine_cache/jobs/<hash16>/           hidden engine job cache (masks/alpha EXRs, CK staging, manifest/logs)
     objects/objNN_<label>/...             per-object final mattes when only Combined was requested
+    aov/mattes.####.exr + layers.json      multi-layer AOV bundle built by Create Reads (Shuffle layers)
   out/
-    combined/combined.####.exr            only if Combined requested (or green-screen key)
-    objects/objNN_<label>/objNN_<label>.####.exr    only if Separate requested
+    combined/combined.####.exr            object workflows: only if Combined requested
+    objects/objNN_<label>/objNN_<label>.####.exr    object workflows: only if Separate requested
+    keying/<hint>_<quality>/<hint>_<quality>.####.exr  keying: preserved per hint + quality variant
   logs/
     rotoist_simple.log                    status/phase log written by the node
     combine.log                           rotoist_cli combine-mattes stdout/stderr
@@ -304,18 +310,12 @@ Only the cache folder is needed; Rotoist creates:
   `<cache>/<node name>` instead; headless runs switch automatically to that subfolder.
 - **Preview matte** changes rewire the internal `Read_preview` (`first/last/frame_mode=start at`, pattern
   `<cache>/out/...#####.exr`) and the Group output switches from plate (not ready) to the chosen matte.
-- **Create Reads** creates/updates/recreates at the node's parent level (root for top-level nodes), beside the node:
-  - `Read_<node>_Combined` (if combined exists),
-  - `Read_<node>_Object_<id>_<label>` for each separate output,
-  - `Rotoist_cache_<node>` backdrop labelled with the cache path and matte names.
-  Each `Read_*` is a **display-ready reader Group** containing `Read_matte` (raw pattern, frame mapping, out-of-range
-  black) → `Matte_rgba` Expression (`rgb = a`, `alpha = a`) → `Output1`, so connecting it to a Viewer shows the matte in
-  RGB and A without extra nodes. Every call is stateless: it derives the requested outputs from the current plan and the
-  actual baked files (works even when `ready`/`preview_items` were cleared, healing them), creates missing readers and
-  backdrop (delete them and press Create Reads → they come back), updates + reloads existing readers, removes stale
-  readers when outputs change, and cleans up old helper nodes that earlier versions placed inside the Rotoist Group.
-  Clicking the button also connects the primary reader (Combined first, else first object) to the active Viewer input A;
-  the automatic post-Run refresh is silent and does not hijack the Viewer. The reader's internal `Read_matte` frame range and the node's preview Read use the **baked span**: for automatic keying range that is the detected keyed span (e.g. frames 6-43 of a 1-84 node range - the reader comes with updated first/last/frame settings and label `frames 6-43`, so skipped frames are neither checked nor held as black outside the keyed range); for normal object workflows it matches the node range. Missing first/last frames of the baked span are reported and skipped; clear status/log/tprint feedback is shown on every click.
+- **Create Reads (AOV bundle reader)** creates/updates at the node's parent level (root for top-level nodes), beside the node:
+  - `Read_<node>_Mattes` - one **display-ready AOV reader Group** backed by `work/aov/mattes.####.exr` (built by `rotoist_cli pack-aov`). Each available matte is an RGBA layer: keying variants are `key_<hint>_<quality>` (`key_no_hint_best`, `key_chroma_hint_best`, `key_subject_hint_best`, ...), object workflows are `combined` plus `objNN_<label>`. `work/aov/layers.json` records labels/hints/quality/source/span/default layer.
+  - `Rotoist_cache_<node>` backdrop labelled with the cache/bundle paths and layer labels.
+  - Inside the Group: `Read_matte` (multi-layer bundle Read, frame mapping, out-of-range black) → `Matte_rgba` **Shuffle** (maps the default/current layer to RGBA so the Group output is display-ready RGB+A) → `Output1`. All AOV layers pass through the Group output: add a Nuke **Shuffle** node downstream, set `in` to the layer (e.g. `key_chroma_hint_best`), `out` to `rgba`, and extract any matte - or pick the layer directly in the Viewer layer dropdown.
+  - Keying hint/quality variants are preserved on disk (`out/keying/<hint>_<quality>/<hint>_<quality>.####.exr`); only the current variant is refreshed. Chroma-hint mattes contain the auto non-screen region (used by CorridorKey as foreground hint), while subject-hint mattes contain the detected subject - on partial-screen plates these can look complementary; the layer names/labels make the difference explicit.
+  - Every call is stateless: rescans the current plan and files on disk (works even when `ready`/`preview_items` were cleared, healing them), rebuilds the AOV bundle only when layers or source files changed, creates missing reader/backdrop (delete and press Create Reads -> they come back), updates/reloads existing reader, removes stale/old-style readers, and cleans old helper nodes that earlier versions placed inside the Rotoist Group. Clicking connects the reader to the active Viewer input A; automatic post-Run refresh is silent. Reader/preview frame range uses the **baked span** (e.g. detected keying span `6-43` of a 1-84 node range). Missing first/last frames are reported and skipped.
 
 ---
 
@@ -479,7 +479,7 @@ US$20M revenue need paid seats). The CorridorKey 2.0 Nuke plugin was consulted f
 - **Live preview:** during a bake the node preview switches to the active object's partial/completed matte; final preview choices are restored at the end.
 - **Estimates:** plan table shows an estimated bake time from `analysis/timing_history.json` (or a heuristic) and updates after each bake.
 - **Keying-range readers:** for automatic keying range, the reader group and preview Read frame range are updated to the detected keying span (not the full node range with black/missing frames).
-- **Create Reads:** root-level reader Groups `Read_<node>_<matte>` (Read ? Matte_rgba RGB=A ? Output) + backdrop; stateless/rebuildable, reloads on every click, cleans legacy hidden nodes inside the Group, removes stale readers; button connects primary reader to the Viewer.
+- **Create Reads (AOV bundle):** one root-level reader Group Read_<node>_Mattes (work/aov/mattes.####.exr; Read_matte -> default-layer Shuffle Matte_rgba RGB=A -> Output1; all RGBA layers pass through for downstream Nuke Shuffle) + backdrop; stateless/rebuildable, rescans disk, cleans legacy nodes inside the Group and old-style readers; button connects the reader to the Viewer.
 
 ---
 
@@ -492,6 +492,27 @@ US$20M revenue need paid seats). The CorridorKey 2.0 Nuke plugin was consulted f
   1. **Coarse probe** (ranges > 12 frames): up to 9 evenly spaced downscaled probe frames (internal `Reformat_probe` → `Write_probe`, 960 px PNG, stored in `analysis/range_probe/`), detected with the Python chroma detector in one refenv-python call; all/none detected → full range.
   2. **Plate cache window:** the plate is cached only for the candidate window (probe span ± one sample step).
   3. **Exact scan:** `rotoist_cli scan-chroma --sequence <cache>/plate/plate.%06d.exr --first --last` reads the cached EXRs (C++ chroma detector matching `engine/rotoist_analysis.py`) and returns per-frame detection + the exact keying span (contiguous detected frames, gaps ≤ 2 bridged; optional `--hint-out <pattern>` writes the auto-chroma foreground hint frames for inspection). The cached range stores `detector_version`, so an older cached span is ignored and recomputed after detector updates.
-  4. **Apply:** engine `First/Last`, SAM tracking, ViTMatte, CorridorKey, combine and output checks all use the keying span; outputs exist only for the span (`out/combined/combined.####.exr` in that range). The result is cached in `analysis/keying_range.json` and `run_state.json` (`keying`), reused by same-plan reruns, and reported in status (`auto keying range A–B (N of M frames; blue/green screen detected; K frames skipped)`) and `plan_json.keying_range`. No screen found → full node range is keyed with a warning; if the reference frame is outside the span it is clamped to the span start.
+  4. **Apply:** engine `First/Last`, SAM tracking, ViTMatte, CorridorKey, combine and output checks all use the keying span; outputs exist only for the span (`out/keying/<hint>_<quality>/<hint>_<quality>.####.exr` in that range; each hint/quality variant is preserved). The result is cached in `analysis/keying_range.json` and `run_state.json` (`keying`), reused by same-plan reruns, and reported in status (`auto keying range A–B (N of M frames; blue/green screen detected; K frames skipped)`) and `plan_json.keying_range`. No screen found → full node range is keyed with a warning; if the reference frame is outside the span it is clamped to the span start.
 - **Version 1.2.0:** native `Rotoist.ofx` and `rotoist_cli.exe` rebuilt (new `Prompt` value `Auto chroma hint (CK)`, shared chroma module, `scan-chroma` command); Python loader modules, installer, config and example updated; manifest/planner version bump so stale engine caches are not reused.
 - **Verification:** `test_progress.py` CH1–CH7 (general + pale-backdrop profiles; CH7 native `scan-chroma` parity + hint mask keeps a grey-blue hat foreground), `nuke_polish_tests.py` CK1–CK10 (5-choice selector, chroma hint run + auto range 2–3, 14-frame probe window 3–8 → span 4–7, subject hint Standard/Rough plans + run, pale-blue sliver range + stale-cache invalidation), `nuke_gui_chroma_frame_test.py` CF1–CF26 (hint modes UI/plan/subject auto-detect), real `SHOT_A` scan → keying range 6–43 of 1–84 (detected frames 6–43; separate residual run 49–51 ignored as smaller span).
+## Update an existing install (`Rotoist-Update.cmd`)
+
+`Rotoist-Update.cmd` (in the install folder, or download/copy it anywhere) checks GitHub and updates an existing standalone install in place:
+
+- Runs `Rotoist-Update.cmd` (double-click) or `Rotoist-Update.cmd -Check` to only report what would change.
+- Compares the installed markers (`cache\setup\markers\repo.commit`, `bundle.sha256`, `models.sha256`) with the latest `main` commit and the latest GitHub release `checksums.txt`.
+- Updates only what changed:
+  - source/scripts/docs from the GitHub main archive (incremental files; preserves `models`, `cache`, `third_party`, `tools\refenv`),
+  - engine bundle (`Rotoist-*.ofx-bundle.zip`, SHA-256 verified) only when its checksum changed,
+  - helper Python packages only when `tools\requirements-runtime.txt` changed,
+  - models only when `models\manifest.json` changed or files are missing (existing model installs only; never downloads CorridorKey).
+- Refreshes the Nuke loader/config (`scripts\install_rotoist.ps1`), runs `rotoist_cli doctor`, and writes an update log at `cache\setup\update.log`.
+- Refuses to run while Nuke is open (close Nuke first). Interactive runs ask `Update now? [Y/n]`; pass `-Yes` for scripts, `-NoPause` to skip the final prompt, `-Dir <folder>` for a custom install location. A checksum/download/doctor failure rolls back the source snapshot and previous engine bundle.
+- Note: dev git checkouts (`.git` present) are not overwritten by the updater; use `git pull`/`scripts\build.ps1` there.
+
+### Next update changes
+
+- **Bake completion Nuke dialog fixed:** post-bake preview/reader refresh is deferred out of the progress timer callback and Read `reload` is queued, avoiding Nuke's modal `I'm already executing something else` after completion when the Viewer shows the Rotoist node.
+- **Keying matte variants:** keying output paths include hint + quality (`out/keying/<hint>_<quality>/...`); trying chroma hint / subject hint / other quality writes a separate preserved variant instead of replacing the earlier matte. Same hint+quality reruns update only that variant.
+- **Create Reads AOV bundle reader:** one `Read_<node>_Mattes` reader carries every available matte as an RGBA AOV layer in `work/aov/mattes.####.exr`; default/current matte is RGB=A, all layers accessible via Shuffle. `rotoist_cli pack-aov` builds the bundle.
+- **Updater:** `Rotoist-Update.cmd` + `scripts\bootstrap_rotoist.ps1 -Update / -Check`; bootstrap incremental fixes (requirements changes trigger `pip install`, engine bundle marker uses SHA-256 instead of version string).

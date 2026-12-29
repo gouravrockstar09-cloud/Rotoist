@@ -169,17 +169,20 @@ def test_create_reads():
           "%.1fs %s" % (secs, pl["objects"][0]["pipeline_label"]))
     st = rotoist_simple.run(g)
     check("CR2 Rough run completes", st.startswith("done:") and g["ready"].value() == 1, st[:120])
-    check("CR3 auto Create Reads created 2 root-level reader groups + backdrop, none inside the Group",
-          root_reader_names(g) == ["Read_RotoistCR_Combined", "Read_RotoistCR_Object_1_minibus"]
+    check("CR3 auto Create Reads created 1 root AOV reader group + backdrop, none inside the Group",
+          root_reader_names(g) == ["Read_RotoistCR_Mattes"]
           and root_backdrop(g) is not None
           and not any(n.name().startswith("Read_RotoistCR_") or n.name() == "Rotoist_cache_RotoistCR" for n in g.nodes()),
           "root=%s inside=%s" % (root_reader_names(g), [n.name() for n in g.nodes()]))
-    rd = nuke.root().node("Read_RotoistCR_Combined")
+    rd = nuke.root().node("Read_RotoistCR_Mattes")
     inner = rd.node("Read_matte") if rd is not None else None
-    check("CR4 reader Group has Read_matte -> Matte_rgba -> Output1 with cache pattern + reload range",
+    r_layers = nuke.layers(rd) if rd is not None else []
+    check("CR4 AOV reader Group has Read_matte -> Matte_rgba (Shuffle) -> Output1 with bundle pattern + range + layers",
           rd is not None and inner is not None and rd.node("Matte_rgba") is not None and rd.node("Output1") is not None
-          and "out/combined/combined" in str(inner["file"].value()) and int(inner["first"].value()) == 0 and int(inner["last"].value()) == 1
-          and inner["raw"].value() is True, str(inner["file"].value()) if inner is not None else "")
+          and rd.node("Matte_rgba").Class() == "Shuffle"
+          and "work/aov/mattes" in str(inner["file"].value()).replace("\\", "/") and int(inner["first"].value()) == 0 and int(inner["last"].value()) == 1
+          and inner["raw"].value() is True and "combined" in r_layers and "obj01_minibus" in r_layers,
+          "file=%s layers=%s" % (str(inner["file"].value()) if inner is not None else "", r_layers))
     # --- render reader output vs Rotoist group output at frame 0 (both PNG RGBA) and check RGB==A (matte loads in RGB)
     d = POL + "/p1_render"; fresh_dir(d)
     try:
@@ -191,9 +194,24 @@ def test_create_reads():
         p_reader = render_png(rd, p_reader_pat, 0)
         p_group = render_png(g, p_group_pat, 0)
         vals = compare_png(p_reader, p_group) if (p_reader and p_group) else [9, 255, 9, 0]
-        check("CR5 reader output loads the baked matte: matches Group output and matte is in RGB and A",
+        check("CR5 AOV reader default layer loads baked matte: matches Group output and matte is in RGB and A",
               bool(p_reader and p_group) and vals[0] < 1.0 and vals[1] <= 2.0 and vals[2] < 1.0 and vals[3] > 5.0,
               "mean_diff=%.4f max_diff=%.1f mean|R-A|=%.4f meanR=%.1f" % tuple(vals[:4]))
+        # extract the per-object layer with a Shuffle node and compare against the Group's object preview
+        sh_obj = nuke.nodes.Shuffle(inputs=[rd], name="TestShuffleObj")
+        sh_obj["in"].setValue("obj01_minibus"); sh_obj["out"].setValue("rgba")
+        p_shuf = render_png(sh_obj, d + "/shuffle_obj.####.png", 0)
+        rotoist_simple._set_preview_choices(g, rotoist_simple._json_knob(g, "preview_items"), current_key="obj1")
+        rotoist_simple._update_preview_read(g)
+        p_obj = render_png(g, d + "/group_obj.####.png", 0)
+        vals2 = compare_png(p_shuf, p_obj) if (p_shuf and p_obj) else [9, 255, 9, 0]
+        check("CR5b Shuffle extracts AOV layer obj01_minibus from reader: matches Group object output (RGB+A)",
+              bool(p_shuf and p_obj) and vals2[0] < 1.0 and vals2[1] <= 2.0 and vals2[2] < 1.0 and vals2[3] > 5.0,
+              "mean_diff=%.4f max_diff=%.1f mean|R-A|=%.4f meanR=%.1f layers=%s" % (tuple(vals2[:4]) + (nuke.layers(rd),)))
+        try: nuke.delete(sh_obj)
+        except Exception: pass
+        rotoist_simple._set_preview_choices(g, rotoist_simple._json_knob(g, "preview_items"), current_key="combined")
+        rotoist_simple._update_preview_read(g)
     except Exception:
         log(traceback.format_exc())
         check("CR5 reader render check exception", False, traceback.format_exc().splitlines()[-1][:160])
@@ -209,15 +227,15 @@ def test_create_reads():
     with g:
         readers = rotoist_simple.make_reads(g)
     st1 = str(g["status"].value())
-    check("CR7 Create Reads from Group context recreates 2 root readers + backdrop (created 2)",
-          len(readers) == 2 and root_reader_names(g) == ["Read_RotoistCR_Combined", "Read_RotoistCR_Object_1_minibus"]
-          and root_backdrop(g) is not None and st1.startswith("Create Reads: created 2") and not [n for n in g.nodes() if n.name().startswith("Read_RotoistCR_")],
+    check("CR7 Create Reads from Group context recreates 1 root AOV reader + backdrop (created 1)",
+          len(readers) == 1 and root_reader_names(g) == ["Read_RotoistCR_Mattes"]
+          and root_backdrop(g) is not None and st1.startswith("Create Reads: created 1") and not [n for n in g.nodes() if n.name().startswith("Read_RotoistCR_")],
           "%s | %s" % (root_reader_names(g), st1))
     with g:
         readers2 = rotoist_simple.make_reads(g)
     st2 = str(g["status"].value())
-    check("CR8 second click updates in place (updated 2, no duplicates)",
-          len(readers2) == 2 and len(root_reader_names(g)) == 2 and "created 0" in st2 and "updated 2" in st2, st2)
+    check("CR8 second click updates in place (updated 1, no duplicates)",
+          len(readers2) == 1 and len(root_reader_names(g)) == 1 and "created 0" in st2 and "updated 1" in st2, st2)
     # --- ready=0 / stale preview_items heal + creation after deleting readers
     for nm in root_reader_names(g):
         n = nuke.root().node(nm)
@@ -228,7 +246,7 @@ def test_create_reads():
     with g:
         readers3 = rotoist_simple.make_reads(g)
     check("CR9 works when ready=0 / preview_items cleared (derives from disk, heals ready + preview choices)",
-          len(readers3) == 2 and root_reader_names(g) == ["Read_RotoistCR_Combined", "Read_RotoistCR_Object_1_minibus"]
+          len(readers3) == 1 and root_reader_names(g) == ["Read_RotoistCR_Mattes"]
           and g["ready"].value() == 1 and len(json.loads(str(g["preview_items"].value()))) == 2,
           "ready=%s items=%d" % (g["ready"].value(), len(json.loads(str(g["preview_items"].value() or "[]")))))
     # --- legacy hidden nodes cleanup inside Group + legacy root Read rename/free
@@ -251,8 +269,8 @@ def test_create_reads():
             readers4 = rotoist_simple.make_reads(g)
         st4 = str(g["status"].value())
         inside_left = [n.name() for n in g.nodes() if n.name().startswith("Read_%s_" % g.name()) or n.name() == "Rotoist_cache_%s" % g.name()]
-        check("CR10 legacy hidden helpers inside the Group removed; new root readers created",
-              not inside_left and len(readers4) == 2 and "cleaned" in st4, "%s | %s" % (st4, inside_left))
+        check("CR10 legacy hidden helpers inside the Group removed; new root AOV reader created",
+              not inside_left and len(readers4) == 1 and "cleaned" in st4, "%s | %s" % (st4, inside_left))
         leg = nuke.root().node("Read_%s_LegacyCombined" % g.name()) or nuke.root().node("Read_%s_LegacyCombined_legacy" % g.name())
         check("CR11 legacy root-level standalone Read freed/renamed", leg is None or "legacy" in leg.name() or not leg.name().startswith("Read_%s_LegacyCombined" % g.name()),
               leg.name() if leg is not None else "deleted")
@@ -265,9 +283,12 @@ def test_create_reads():
     rotoist_simple._set_json_knob(g, "selection_json", sel2)
     with g:
         readers5 = rotoist_simple.make_reads(g)
-    check("CR12 stale Combined reader removed when outputs change; object reader kept",
-          root_reader_names(g) == ["Read_RotoistCR_Object_1_minibus"] and len(readers5) == 1,
-          str(root_reader_names(g)))
+    rd5 = readers5[0] if readers5 else None
+    l5 = nuke.layers(rd5) if rd5 is not None else []
+    check("CR12 outputs change (separate only): AOV reader updated to only obj01_minibus layer (combined removed)",
+          root_reader_names(g) == ["Read_RotoistCR_Mattes"] and len(readers5) == 1
+          and "obj01_minibus" in l5 and "combined" not in l5 and "updated 1" in str(g["status"].value()),
+          "%s layers=%s status=%s" % (root_reader_names(g), l5, str(g["status"].value())[:120]))
     # --- missing outputs -> no broken readers, clear message (quiet avoids blocking dialog)
     shutil.rmtree(cache + "/out", ignore_errors=True)
     with g:
@@ -488,12 +509,12 @@ def test_manual_chroma_keyer():
     st = rotoist_simple.run(g)
     el = time.time() - t0
     sel2 = json.loads(str(g["selection_json"].value() or "{}"))
-    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/combined/combined.*.exr"))
+    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/no_hint_standard/no_hint_standard.*.exr"))
     manif = manifests(cache)
     ck_nohint = any(str((m.get("refiner") or {}).get("mode")) == "corridorkey"
                     and str((m.get("prompt") or {}).get("type")) == "none" for m in manif)
-    check("CK4 Run with selector = CorridorKey keys directly without Selector (auto keying selection, CorridorKey no-hint, combined EXRs)",
-          str(st).startswith("done:") and g["ready"].value() == 1 and len(files) == 2 and el < 90
+    check("CK4 Run with selector = CorridorKey keys directly without Selector (auto keying selection, CorridorKey no-hint, variant EXRs)",
+          str(st).startswith("done:") and g["ready"].value() == 1 and files == ["no_hint_standard.0000.exr", "no_hint_standard.0001.exr"] and el < 90
           and (sel2.get("green_screen") or {}).get("enabled") is True and ck_nohint,
           "%.1fs | %s | files=%s | ck_nohint=%s | key=%s" % (el, str(st)[:80], files, ck_nohint, (sel2.get("green_screen") or {}).get("key")))
     k.setValue("Separate mattes")
@@ -598,7 +619,7 @@ def test_keying_hints_and_range():
     t0 = time.time()
     st = rotoist_simple.run(g)
     el = time.time() - t0
-    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/combined/combined.*.exr"))
+    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/chroma_hint_rough/chroma_hint_rough.*.exr"))
     kr = _keying_range_file(cache)
     pj2 = json.loads(str(g["plan_json"].value() or "{}"))
     manif = manifests(cache)
@@ -607,7 +628,7 @@ def test_keying_hints_and_range():
     hint_dirs = glob.glob(cache + "/work/engine_cache/jobs/*/ck/hint")
     hint_files = glob.glob(hint_dirs[0] + "/hint.*.exr") if hint_dirs else []
     check("CK7c Run auto-detects keying range 2..3 of 0..5, stages auto-chroma hint frames (2), keys only those frames with CorridorKey",
-          str(st).startswith("done:") and files == ["combined.0002.exr", "combined.0003.exr"]
+          str(st).startswith("done:") and files == ["chroma_hint_rough.0002.exr", "chroma_hint_rough.0003.exr"]
           and int(kr.get("first", -1)) == 2 and int(kr.get("last", -1)) == 3
           and int(kr.get("node_first", -1)) == 0 and int(kr.get("node_last", -1)) == 5
           and int((pj2.get("keying_range") or {}).get("first", -1)) == 2 and int((pj2.get("keying_range") or {}).get("last", -1)) == 3
@@ -616,8 +637,8 @@ def test_keying_hints_and_range():
           and ("keying range 2\u20133 (2 of 6 frames)" in str(st)),
           "%.1fs | %s | files=%s | kr=%s..%s | hint_from=%s hint_files=%d" % (el, str(st)[:120], files, kr.get("first"), kr.get("last"), ck0.get("hint_from"), len(hint_files)))
     # keying-range readers + preview must use the keyed span 2-3, not the node range 0-5
-    def _reader_info(node, label="Combined"):
-        grp = nuke.root().node("Read_%s_%s" % (node.name(), label))
+    def _reader_info(node, label=None):
+        grp = nuke.root().node("Read_%s_Mattes" % node.name())
         rd = grp.node("Read_matte") if grp is not None else None
         return grp, rd
     rdg, rdm = _reader_info(g)
@@ -627,7 +648,8 @@ def test_keying_hints_and_range():
           and int(rdm["first"].value()) == 2 and int(rdm["last"].value()) == 3
           and int(rdm["origfirst"].value()) == 2 and int(rdm["origlast"].value()) == 3
           and str(rdm["frame"].value()) == "2" and str(rdm["frame_mode"].value()) == "start at"
-          and "frames 2\u20133" in str(rdg["label"].value())
+          and "frames 2-3" in str(rdg["label"].value())
+          and "key_chroma_hint_rough" in nuke.layers(rdg)
           and pvr is not None and int(pvr["first"].value()) == 2 and int(pvr["last"].value()) == 3,
           "reader=%s preview=%s/%s label=%s" % (
               (rdm["first"].value(), rdm["last"].value(), rdm["frame"].value()) if rdm is not None else None,
@@ -652,17 +674,17 @@ def test_keying_hints_and_range():
     kr2 = _keying_range_file(cache)
     check("CK7d same-plan rerun reuses the detected keying range 2..3 and completes quickly",
           str(st2).startswith("done:") and el2 < 15.0 and int(kr2.get("first", -1)) == 2 and int(kr2.get("last", -1)) == 3
-          and sorted(os.path.basename(p) for p in glob.glob(cache + "/out/combined/combined.*.exr")) == ["combined.0002.exr", "combined.0003.exr"],
+          and sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/chroma_hint_rough/chroma_hint_rough.*.exr")) == ["chroma_hint_rough.0002.exr", "chroma_hint_rough.0003.exr"],
           "%.1fs | %s" % (el2, str(st2)[:110]))
     # genuinely missing frame inside the keyed span must still be reported as missing
     try:
-        os.remove(cache + "/out/combined/combined.0003.exr")
+        os.remove(cache + "/out/keying/chroma_hint_rough/chroma_hint_rough.0003.exr")
     except Exception:
         pass
     valid7, miss7, _heal7 = rotoist_simple._items_from_disk(g, cache)
     readers7g = rotoist_simple.make_reads(g, quiet=True)
-    check("CK7g missing frame inside keyed span is still detected (missing: Combined, no reader)",
-          valid7 == [] and miss7 == ["Combined"] and readers7g == [],
+    check("CK7g missing frame inside keyed span is still detected (missing current variant, no reader)",
+          valid7 == [] and len(miss7) == 1 and "chroma hint" in miss7[0] and readers7g == [],
           "valid=%s missing=%s readers=%s" % ([x.get("label") for x in valid7], miss7, len(readers7g)))
     nuke.delete(g); nuke.delete(r)
 
@@ -685,12 +707,12 @@ def test_keying_hints_and_range():
     el = time.time() - t0
     kr = _keying_range_file(cache)
     plates = sorted(os.path.basename(p) for p in glob.glob(cache + "/plate/plate.*.exr"))
-    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/combined/combined.*.exr"))
+    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/chroma_hint_rough/chroma_hint_rough.*.exr"))
     psa = {}
     try: psa = json.load(open(cache + "/analysis/range_probe/probe_samples.json", encoding="utf-8"))
     except Exception: pass
     exps = [4, 5, 6, 7]
-    files_ok = files == ["combined.%04d.exr" % f for f in exps]
+    files_ok = files == ["chroma_hint_rough.%04d.exr" % f for f in exps]
     plate_ok = plates == ["plate.%06d.exr" % f for f in range(3, 9)]
     check("CK8 14-frame sequence: coarse probe (9 samples) narrows plate cache to 3..8 (6 frames), exact scan narrows keying to 4..7 (4 of 14 frames)",
           str(st).startswith("done:") and plate_ok and files_ok
@@ -707,7 +729,8 @@ def test_keying_hints_and_range():
           rdg8 is not None and rdm8 is not None and len(readers8) == 1
           and int(rdm8["first"].value()) == 4 and int(rdm8["last"].value()) == 7
           and int(rdm8["origfirst"].value()) == 4 and int(rdm8["origlast"].value()) == 7
-          and "frames 4\u20137" in str(rdg8["label"].value())
+          and "frames 4-7" in str(rdg8["label"].value())
+          and "key_chroma_hint_rough" in nuke.layers(rdg8)
           and pvr8 is not None and int(pvr8["first"].value()) == 4 and int(pvr8["last"].value()) == 7
           and st8.startswith("Create Reads: created 0, updated 1 reader") and "missing" not in st8,
           "reader=%s preview=%s/%s status=%s" % (
@@ -751,7 +774,7 @@ def test_keying_hints_and_range():
     hmask = cache + "/" + str(ho.get("mask_rel") or "analysis/selection/hint_subject.png")
     pj2 = json.loads(str(g["plan_json"].value() or "{}"))
     pl2 = ((pj2.get("objects") or [{}])[0].get("pipeline") or {})
-    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/combined/combined.*.exr"))
+    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/subject_hint_standard/subject_hint_standard.*.exr"))
     manif = manifests(cache)
     vck = [m for m in manif if (m.get("refiner") or {}).get("mode") == "vitmatte_ck"]
     ck0 = ((vck[0].get("corridorkey") or {}) if vck else {})
@@ -759,10 +782,88 @@ def test_keying_hints_and_range():
           str(st).startswith("done:") and os.path.isfile(hmask) and bool(ho.get("label"))
           and str((sel2.get("green_screen") or {}).get("key") or "") in ("green", "blue")
           and pl2.get("refiner") == "vitmatte_ck" and str((pj2.get("objects") or [{}])[0].get("mask_rel")) == "analysis/selection/hint_subject.png"
-          and files == ["combined.0000.exr", "combined.0001.exr"] and len(vck) == 1
+          and files == ["subject_hint_standard.0000.exr", "subject_hint_standard.0001.exr"] and len(vck) == 1
           and ck0.get("hint_from") == "vitmatte" and ck0.get("hint_frames") is True
           and ("keying range" not in str(st)),   # all frames detected -> no skipped frames note
           "%.1fs | %s | hint=%s (%s) | files=%s | hint_from=%s" % (el, str(st)[:100], ho.get("label"), ho.get("category"), files, ck0.get("hint_from")))
+    nuke.delete(g); nuke.delete(r)
+
+
+def test_variant_preservation_and_aov():
+    import rotoist_simple, rotoist_plan
+    log("== P8. Keying variants preserved (hint+quality) + AOV bundle layers ==")
+    seq = POL + "/p8_var_seq"
+    _make_seq_png(seq, [2, 3], n=6)
+    cache = POL + "/p8_variants"
+    fresh_dir(cache)
+    r = make_read(seq + "/f.####.png", 0, 5)
+    g = rotoist_simple.create(connect_selected=False)
+    g.setName("RotoistVariants", uncollide=True)
+    g.setInput(0, r)
+    rotoist_simple.range_from_input(g)
+    g["cache_dir"].setValue(cache)
+    g["quality"].setValue("Rough")
+    g["chroma_keyer"].setValue("CorridorKey + chroma hint")
+    rotoist_simple.knob_changed(g, g.knob("chroma_keyer"))
+    st1 = rotoist_simple.run(g)
+    rough_dir = cache + "/out/keying/chroma_hint_rough"
+    rough_files = sorted(os.path.basename(p) for p in glob.glob(rough_dir + "/*.exr"))
+    def _hashes(paths):
+        import hashlib
+        out = {}
+        for p in paths:
+            with open(p, "rb") as f:
+                out[os.path.basename(p)] = hashlib.sha1(f.read()).hexdigest()
+        return out
+    rough_hashes = _hashes([rough_dir + "/" + f for f in rough_files])
+    # same hint, different quality -> separate variant; rough files stay untouched
+    g["quality"].setValue("Standard")
+    rotoist_simple.knob_changed(g, g.knob("quality"))
+    st2 = rotoist_simple.run(g)
+    std_dir = cache + "/out/keying/chroma_hint_standard"
+    std_files = sorted(os.path.basename(p) for p in glob.glob(std_dir + "/*.exr"))
+    rough_hashes_after = _hashes([rough_dir + "/" + f for f in rough_files])
+    check("CK11a different keying quality writes a separate variant; earlier chroma_hint_rough matte preserved byte-identical",
+          str(st1).startswith("done:") and str(st2).startswith("done:")
+          and rough_files == ["chroma_hint_rough.0002.exr", "chroma_hint_rough.0003.exr"]
+          and std_files == ["chroma_hint_standard.0002.exr", "chroma_hint_standard.0003.exr"]
+          and rough_hashes == rough_hashes_after,
+          "rough=%s std=%s same=%s" % (rough_files, std_files, rough_hashes == rough_hashes_after))
+    # AOV bundle carries both variants as layers; reader exposes both
+    man_path = cache + "/work/aov/layers.json"
+    try:
+        man = json.load(open(man_path, encoding="utf-8"))
+    except Exception:
+        man = {}
+    layers_meta = [e.get("layer") for e in (man.get("layers") or [])]
+    grp = nuke.root().node("Read_RotoistVariants_Mattes")
+    rdm = grp.node("Read_matte") if grp is not None else None
+    r_layers = nuke.layers(grp) if grp is not None else []
+    check("CK11b AOV bundle + reader carry both keying variants as layers (old matte layer survives)",
+          "key_chroma_hint_rough" in layers_meta and "key_chroma_hint_standard" in layers_meta
+          and grp is not None and rdm is not None
+          and "key_chroma_hint_rough" in r_layers and "key_chroma_hint_standard" in r_layers
+          and "work/aov/mattes" in str(rdm["file"].value()).replace("\\", "/")
+          and int(rdm["first"].value()) == 2 and int(rdm["last"].value()) == 3,
+          "meta=%s reader_layers=%s" % (layers_meta, r_layers))
+    # rerun rough variant: rough replaced, standard untouched
+    g["quality"].setValue("Rough")
+    rotoist_simple.knob_changed(g, g.knob("quality"))
+    std_hashes = _hashes([std_dir + "/" + f for f in std_files])
+    st3 = rotoist_simple.run(g)
+    std_hashes_after = _hashes([std_dir + "/" + f for f in std_files])
+    check("CK11c rerun same hint+quality (Rough) refreshes only that variant; chroma_hint_standard preserved byte-identical",
+          str(st3).startswith("done:") and std_hashes == std_hashes_after
+          and sorted(os.path.basename(p) for p in glob.glob(rough_dir + "/*.exr")) == rough_files,
+          "std_same=%s rough=%s" % (std_hashes == std_hashes_after, sorted(os.path.basename(p) for p in glob.glob(rough_dir + "/*.exr"))))
+    # plan variants for all hint modes are distinct
+    vids = []
+    for h in ("none", "chroma", "subject"):
+        selp = {"outputs": {"combined": True, "separate": False}, "green_screen": {"enabled": True, "key": "blue", "hint": h}, "objects": []}
+        pv = rotoist_plan.plan(selp, "hero", True, 2)
+        vids.append(pv.get("keying_variant"))
+    check("CK11d hint modes + quality map to distinct variant ids/layers (no_hint_best, chroma_hint_best, subject_hint_best)",
+          vids == ["no_hint_best", "chroma_hint_best", "subject_hint_best"], str(vids))
     nuke.delete(g); nuke.delete(r)
 
 
@@ -786,22 +887,23 @@ def test_pale_backdrop_range():
     st = rotoist_simple.run(g)
     el = time.time() - t0
     kr = _keying_range_file(cache)
-    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/combined/combined.*.exr"))
+    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/chroma_hint_rough/chroma_hint_rough.*.exr"))
     plates = sorted(os.path.basename(p) for p in glob.glob(cache + "/plate/plate.*.exr"))
     check("CK10 pale-blue backdrop sliver (frames 2..11 of 0..13) auto-detected: keying range 2..11, grey-blue hat-like object ignored (not 0..13)",
-          str(st).startswith("done:") and files == ["combined.%04d.exr" % f for f in range(2, 12)]
+          str(st).startswith("done:") and files == ["chroma_hint_rough.%04d.exr" % f for f in range(2, 12)]
           and int(kr.get("first", -1)) == 2 and int(kr.get("last", -1)) == 11
           and int(kr.get("node_first", -1)) == 0 and int(kr.get("node_last", -1)) == 13
           and int(kr.get("detector_version", 0)) == rotoist_simple.KEYING_DETECTOR_VERSION
           and ("keying range 2\u201311 (10 of 14 frames)" in str(st)),
           "%.1fs | %s | files=%s | plates=%s | kr=%s..%s" % (el, str(st)[:140], files[:2] + ["..."] + files[-1:] if files else [], plates[:2] + ["..."] + plates[-1:] if plates else [], kr.get("first"), kr.get("last")))
     # auto Create Reads / preview use the detected keyed span 2..11
-    grp = nuke.root().node("Read_%s_Combined" % g.name())
+    grp = nuke.root().node("Read_%s_Mattes" % g.name())
     rdm = grp.node("Read_matte") if grp is not None else None
     pvr = rotoist_simple._inner(g, "Read_preview")
     check("CK10b detected keyed span drives reader + preview range 2..11 (not the full 0..13 node range)",
           rdm is not None and int(rdm["first"].value()) == 2 and int(rdm["last"].value()) == 11
           and str(rdm["frame"].value()) == "2" and str(rdm["frame_mode"].value()) == "start at"
+          and "key_chroma_hint_rough" in nuke.layers(grp)
           and pvr is not None and int(pvr["first"].value()) == 2 and int(pvr["last"].value()) == 11,
           "reader=%s preview=%s/%s" % ((rdm["first"].value(), rdm["last"].value()) if rdm is not None else None,
                                        pvr["first"].value() if pvr is not None else None, pvr["last"].value() if pvr is not None else None))
@@ -833,7 +935,7 @@ def main():
     if os.path.isdir(POL):
         shutil.rmtree(POL, ignore_errors=True)
     os.makedirs(POL, exist_ok=True)
-    for fn in (test_create_reads, test_resume_and_labels, test_auto_probe, test_refine_backend, test_manual_chroma_keyer, test_keying_hints_and_range, test_pale_backdrop_range):
+    for fn in (test_create_reads, test_resume_and_labels, test_auto_probe, test_refine_backend, test_manual_chroma_keyer, test_keying_hints_and_range, test_variant_preservation_and_aov, test_pale_backdrop_range):
         try:
             fn()
         except Exception:

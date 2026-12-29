@@ -8,6 +8,7 @@ under <cache>/out (combined and/or per object). Outputs are read back through a 
 UX pattern follows the CorridorKey 2.0 Nuke plugin (Group node, required cache folder, internal Write + hidden state,
 cache-backed Read, Create Reads). Implementation is Rotoist's own and uses the Rotoist data model/planner.
 """
+import hashlib
 import json
 import os
 import re
@@ -989,17 +990,71 @@ def _render_plate(node, first, last):
 
 
 # ---------------------------------------------------------------- selection / plan knobs
+def _keying_variant_rel(vid):
+    return "out/keying/%s/%s.####.exr" % (vid, vid)
+
+
+def _keying_variant_label(vid):
+    kv = rotoist_plan.keying_variant_from_id(vid)
+    return ("Combined (%s)" % kv["label"]) if kv else ("Combined (%s)" % vid)
+
+
+def _keying_plan_item(plan):
+    if not plan or not plan.get("green_screen"):
+        return None
+    vid = str(plan.get("keying_variant") or "")
+    if not vid:
+        kv = rotoist_plan.keying_variant(plan.get("hint") or "none", plan.get("quality") or "standard")
+        vid = kv["id"]
+    kv = rotoist_plan.keying_variant_from_id(vid) or {}
+    rel = plan.get("combined_rel") or _keying_variant_rel(vid)
+    label = plan.get("combined_label") or _keying_variant_label(vid)
+    return {"key": "key_" + vid, "label": label, "rel": rel, "kind": "keying",
+            "variant": vid, "hint": kv.get("hint"), "quality": kv.get("quality"),
+            "quality_label": kv.get("quality_label"), "layer": kv.get("layer") or ("key_" + vid)}
+
+
+def _keying_variant_items_on_disk(cache, span_first, span_last):
+    """All existing keying matte variants under <cache>/out/keying/<variant>/ (validated at span edges)."""
+    base = cache + "/out/keying"
+    out = []
+    try:
+        names = sorted(os.listdir(base))
+    except Exception:
+        return out
+    for vid in names:
+        kv = rotoist_plan.keying_variant_from_id(vid)
+        if not kv:
+            continue
+        rel = _keying_variant_rel(vid)
+        pat = cache + "/" + rel
+        if not (os.path.isfile(_format_frame_path(pat, span_first)) and os.path.isfile(_format_frame_path(pat, span_last))):
+            continue
+        out.append({"key": "key_" + vid, "label": _keying_variant_label(vid), "rel": rel, "kind": "keying",
+                    "variant": vid, "hint": kv["hint"], "quality": kv["quality"],
+                    "quality_label": kv["quality_label"], "layer": kv["layer"]})
+    return out
+
+
 def _selection_summary_items(node, selection, plan):
     items = []
     if not plan or not plan.get("ok"):
         return items
     outs = plan.get("outputs") or {}
     if outs.get("combined"):
-        items.append({"key": "combined", "label": "Combined", "rel": plan.get("combined_rel", "out/combined/combined.####.exr")})
+        if plan.get("green_screen"):
+            it = _keying_plan_item(plan)
+            if it:
+                items.append(it)
+        else:
+            items.append({"key": "combined", "label": "Combined", "rel": plan.get("combined_rel", "out/combined/combined.####.exr"),
+                          "kind": "object", "layer": "combined"})
     if outs.get("separate") and not plan.get("green_screen"):
         for o in plan.get("objects", []):
-            items.append({"key": "obj%d" % int(o["id"]), "label": "Object %d — %s" % (int(o["id"]), o.get("label", "object")),
-                          "rel": o.get("final_output_rel", "")})
+            safe = str(o.get("safe_label") or rotoist_plan._safe_label(o.get("label", "object")))
+            items.append({"key": "obj%d" % int(o["id"]), "label": "Object %d - %s" % (int(o["id"]), o.get("label", "object")),
+                          "rel": o.get("final_output_rel", ""), "kind": "object",
+                          "layer": "obj%02d_%s" % (int(o["id"]), safe)})
     return items
 
 
@@ -1013,9 +1068,17 @@ def _set_preview_choices(node, items, current_key=None):
     want = labels[0]
     if current_key:
         for it in items:
-            if it["key"] == current_key:
+            if it.get("key") == current_key:
                 want = it["label"]
                 break
+    else:
+        # preserve the current choice if it still exists
+        try:
+            cur = str(k.value())
+            if cur in labels:
+                want = cur
+        except Exception:
+            pass
     try:
         k.setValue(want)
     except Exception:
@@ -1034,6 +1097,40 @@ def _current_preview_item(node):
         if it.get("label") == cur:
             return it
     return items[0]
+
+
+def _request_read_reload(rd):
+    """Queue a Read 'reload' knob execution outside the current Nuke callback/timer context.
+
+    Calling knob.execute() synchronously from a timer/knob callback while Nuke or the Viewer is still unwinding
+    triggers Nuke's modal error 'I'm already executing something else'. The deferred single-shot runs when Nuke is
+    idle; the node is re-resolved by name before execution in case it was deleted meanwhile."""
+    if rd is None or not nuke.GUI:
+        return
+    try:
+        if rd.knob("reload") is None:
+            return
+    except Exception:
+        return
+    try:
+        name = rd.fullName()
+    except Exception:
+        return
+    def _do():
+        try:
+            n = nuke.toNode(name)
+            if n is not None and n.knob("reload") is not None:
+                n.knob("reload").execute()
+        except Exception:
+            pass
+    try:
+        from PySide6 import QtCore
+        QtCore.QTimer.singleShot(0, _do)
+    except Exception:
+        try:
+            rd.knob("reload").execute()
+        except Exception:
+            pass
 
 
 def _set_preview_read_pattern(node, pat, first, last, reload=True):
@@ -1058,10 +1155,7 @@ def _set_preview_read_pattern(node, pat, first, last, reload=True):
         if rd.knob("on_error"):
             rd["on_error"].setValue("black")
         if reload and nuke.GUI and rd.knob("reload"):
-            try:
-                rd["reload"].execute()
-            except Exception:
-                pass
+            _request_read_reload(rd)
         return True
     except Exception:
         return False
@@ -2812,10 +2906,6 @@ def _finish_job(node, job, ok, message, state=None):
         except Exception:
             pass
         try:
-            _update_preview_read(node)
-        except Exception:
-            pass
-        try:
             plan = job.get("plan") or {}
             plan["timing_estimate"] = rotoist_plan.estimate_plan_seconds(plan, _load_timing_history(job["cache"]))
             _set_json_knob(node, "plan_json", plan)
@@ -2823,13 +2913,10 @@ def _finish_job(node, job, ok, message, state=None):
                 json.dump(plan, _pf, indent=1)
         except Exception:
             pass
-        _write_info(node, job["cache"], job.get("selection"), job["plan"], status="done", first=job["first"], last=job["last"])
+        _write_info(node, job["cache"], job.get("selection"), job.get("plan"), status="done", first=job["first"], last=job["last"])
         _status(node, message, log=True)
-        try:
-            make_reads(node, quiet=True)
-        except Exception:
-            pass
         _persist_run_state(job["cache"], job, "done")
+        _schedule_post_finish_refresh(node)
     else:
         try:
             node["ready"].setValue(0)
@@ -2863,8 +2950,21 @@ def _finish_success(node, job):
         return
     selection = job.get("selection") or {}
     items = _selection_summary_items(node, selection, plan)
+    want_key = "combined" if any(it.get("key") == "combined" for it in items) else (items[0].get("key") if items else None)
+    if plan.get("green_screen"):
+        span_first, span_last = _baked_span(node, cache, selection)
+        cur = _keying_plan_item(plan)
+        disk = _keying_variant_items_on_disk(cache, span_first, span_last)
+        merged, seen = [], set()
+        if cur:
+            merged.append(cur); seen.add(cur.get("key"))
+        for it in disk:
+            if it.get("key") not in seen:
+                merged.append(it); seen.add(it.get("key"))
+        if merged:
+            items = merged
+            want_key = cur.get("key") if cur else merged[0].get("key")
     _set_json_knob(node, "preview_items", items)
-    want_key = "combined" if any(it["key"] == "combined" for it in items) else (items[0]["key"] if items else None)
     _set_preview_choices(node, items, current_key=want_key)
     outs = []
     if plan["outputs"].get("combined"):
@@ -2881,6 +2981,34 @@ def _finish_success(node, job):
             int(kk.get("node_last", 0)) - int(kk.get("node_first", 0)) + 1)
     job["done_msg"] = msg
     _finish_job(node, job, True, msg)
+
+
+def _post_finish_ui_refresh(node):
+    try:
+        if nuke.toNode(node.fullName()) is None:
+            return
+    except Exception:
+        return
+    try:
+        _update_preview_read(node)
+    except Exception:
+        pass
+    try:
+        make_reads(node, quiet=True)
+    except Exception:
+        pass
+
+
+def _schedule_post_finish_refresh(node):
+    """Refresh preview/readers after bake completion without nesting Nuke executions inside the poll timer."""
+    if not nuke.GUI:
+        _post_finish_ui_refresh(node)
+        return
+    try:
+        from PySide6 import QtCore
+        QtCore.QTimer.singleShot(0, lambda n=node: _post_finish_ui_refresh(n))
+    except Exception:
+        _post_finish_ui_refresh(node)
 
 
 # ---------------------------------------------------------------- cancel / poll / run
@@ -3125,16 +3253,35 @@ def run(node):
     skip_probe = False
     try:
         if start_fresh:
-            for sub in ("plate", "work", "out"):
-                p = os.path.join(cache, sub)
-                if os.path.isdir(p):
-                    shutil.rmtree(p, ignore_errors=True)
+            if is_keying:
+                # preserve other keying hint/quality variants; only the current variant + shared caches reset
+                kv_id = str(plan.get("keying_variant") or "")
+                if kv_id:
+                    shutil.rmtree(os.path.join(cache, "out", "keying", kv_id), ignore_errors=True)
+                    shutil.rmtree(os.path.join(cache, "work", "green_screen", kv_id), ignore_errors=True)
+                for sub in ("plate", os.path.join("work", "engine_cache", "jobs"), os.path.join("work", "engine_cache", "logs")):
+                    p = os.path.join(cache, sub)
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+            else:
+                for sub in ("plate", "work", os.path.join("out", "combined"), os.path.join("out", "objects")):
+                    p = os.path.join(cache, sub)
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
         else:
             if not plate_same:
                 shutil.rmtree(os.path.join(cache, "plate"), ignore_errors=True)
             if not same:
-                shutil.rmtree(os.path.join(cache, "work"), ignore_errors=True)
-                shutil.rmtree(os.path.join(cache, "out"), ignore_errors=True)
+                if is_keying:
+                    # different hint/quality variants are preserved; refresh only this variant's own output
+                    kv_id = str(plan.get("keying_variant") or "")
+                    if kv_id:
+                        shutil.rmtree(os.path.join(cache, "out", "keying", kv_id), ignore_errors=True)
+                        shutil.rmtree(os.path.join(cache, "work", "green_screen", kv_id), ignore_errors=True)
+                else:
+                    shutil.rmtree(os.path.join(cache, "work"), ignore_errors=True)
+                    shutil.rmtree(os.path.join(cache, "out", "combined"), ignore_errors=True)
+                    shutil.rmtree(os.path.join(cache, "out", "objects"), ignore_errors=True)
         os.makedirs(cache, exist_ok=True)
         _ensure_dirs(cache)
     except Exception as exc:
@@ -3380,24 +3527,37 @@ def _reader_name(node, label):
 def _items_from_disk(node, cache):
     """Derive matte items from the current selection/plan and actual baked files (not only ready/preview_items).
 
-    Returns (valid_items, missing_labels, healed)."""
+    Returns (valid_items, missing_labels, healed). For keying plans every existing hint/quality variant on disk
+    is listed (the current plan variant first)."""
     first, last = int(node["range_first"].value()), int(node["range_last"].value())
     cached = _json_knob(node, "preview_items", []) or []
     items = list(cached)
     healed = False
     sel = _json_knob(node, "selection_json", None)
+    plan_obj = None
+    # For automatic keying range the outputs exist only on the keyed span (e.g. 6-43 inside 1-84):
+    # validate first and last frames of that baked span, not the full node range.
+    span_first, span_last = _baked_span(node, cache, sel)
     if sel:
         try:
             q = str(node["quality"].value()).lower()
             pl = rotoist_plan.plan(sel, q, _ck_available(), max(1, last - first + 1))
             if pl.get("ok"):
-                items = _selection_summary_items(node, sel, pl)
+                plan_obj = pl
+                if pl.get("green_screen"):
+                    cur = _keying_plan_item(pl)
+                    disk = _keying_variant_items_on_disk(cache, span_first, span_last)
+                    items, seen = [], set()
+                    if cur:
+                        items.append(cur); seen.add(cur.get("key"))
+                    for it in disk:
+                        if it.get("key") not in seen:
+                            items.append(it); seen.add(it.get("key"))
+                else:
+                    items = _selection_summary_items(node, sel, pl)
         except Exception:
             pass
     valid, missing = [], []
-    # For automatic keying range the outputs exist only on the keyed span (e.g. 12-39 inside 1-84):
-    # validate first and last frames of that baked span, not the full node range.
-    span_first, span_last = _baked_span(node, cache, sel)
     for it in items:
         rel = str(it.get("rel") or "").lstrip("/")
         if not rel:
@@ -3414,8 +3574,20 @@ def _items_from_disk(node, cache):
             old = _json_knob(node, "preview_items", []) or []
             same = [(x.get("label"), x.get("rel")) for x in old] == [(x.get("label"), x.get("rel")) for x in valid]
             if not same:
+                want_key = None
+                if plan_obj and plan_obj.get("green_screen"):
+                    want_key = "key_" + str(plan_obj.get("keying_variant") or "")
+                try:
+                    cur_label = str(node["preview_matte"].value())
+                except Exception:
+                    cur_label = ""
+                if not want_key or not any(x.get("key") == want_key for x in valid):
+                    for x in valid:
+                        if x.get("label") == cur_label:
+                            want_key = x.get("key")
+                            break
                 _set_json_knob(node, "preview_items", valid)
-                _set_preview_choices(node, valid)
+                _set_preview_choices(node, valid, current_key=want_key)
                 healed = True
             try:
                 if int(node["ready"].value()) != 1:
@@ -3480,7 +3652,111 @@ def _cleanup_hidden_legacy_reads(node, cache, parent):
     return removed
 
 
-def _configure_reader_group(grp, pat, first, last, label, cache, item):
+def _aov_layer_slug(it):
+    base = str(it.get("layer") or "").strip()
+    if not base:
+        if it.get("kind") == "keying" or it.get("variant"):
+            base = "key_" + str(it.get("variant") or it.get("key") or "keying")
+        elif it.get("key") == "combined":
+            base = "combined"
+        else:
+            base = str(it.get("label") or it.get("key") or "matte")
+    base = re.sub(r"[^A-Za-z0-9_]", "_", base)
+    if not base or base[0].isdigit():
+        base = "m_" + base
+    return base
+
+
+def _aov_bundle_spec(cache, valid, first, last, default_key=None):
+    entries, used, default_layer = [], set(), None
+    for it in valid:
+        base = _aov_layer_slug(it)
+        lname, n = base, 2
+        while lname in used:
+            lname = "%s_%d" % (base, n); n += 1
+        used.add(lname)
+        e = {"layer": lname, "label": str(it.get("label") or lname),
+             "rel": str(it.get("rel") or "").lstrip("/"),
+             "kind": str(it.get("kind") or ("keying" if it.get("variant") else "object")),
+             "key": it.get("key")}
+        for k in ("variant", "hint", "quality", "quality_label"):
+            if it.get(k) is not None:
+                e[k] = it.get(k)
+        entries.append(e)
+        if default_key and it.get("key") == default_key:
+            default_layer = lname
+    if entries and not default_layer:
+        default_layer = entries[0]["layer"]
+    return entries, default_layer
+
+
+def _aov_signature(cache, entries, first, last):
+    h = hashlib.sha1()
+    meta = {"first": int(first), "last": int(last),
+            "layers": [{k: e.get(k) for k in ("layer", "rel", "label", "kind", "variant", "hint", "quality", "quality_label")} for e in entries]}
+    h.update(json.dumps(meta, sort_keys=True).encode("utf-8"))
+    for e in entries:
+        pat = cache + "/" + e["rel"]
+        for f in range(int(first), int(last) + 1):
+            p = _format_frame_path(pat, f)
+            try:
+                st = os.stat(p)
+                h.update(("%d:%d:%d;" % (f, st.st_size, st.st_mtime_ns)).encode("ascii"))
+            except Exception:
+                h.update(b"missing;")
+    return h.hexdigest()
+
+
+def _ensure_aov_bundle(cache, valid, first, last, default_key=None):
+    """Build/refresh <cache>/work/aov/mattes.####.exr with one RGBA AOV layer per available matte."""
+    entries, default_layer = _aov_bundle_spec(cache, valid, first, last, default_key)
+    bundle_rel = "work/aov/mattes.####.exr"
+    man_rel = "work/aov/layers.json"
+    manifest = {"version": 1, "bundle_rel": bundle_rel, "first": int(first), "last": int(last),
+                "default_layer": default_layer, "layers": entries}
+    signature = _aov_signature(cache, entries, first, last)
+    manifest["signature"] = signature
+    man_path = cache + "/" + man_rel
+    bundle_pat = cache + "/" + bundle_rel
+    ok_existing = False
+    old_manifest = None
+    try:
+        with open(man_path, "r", encoding="utf-8") as f:
+            old_manifest = json.load(f)
+        if isinstance(old_manifest, dict) and old_manifest.get("signature") == signature:
+            ok_existing = all(os.path.isfile(_format_frame_path(bundle_pat, f)) for f in range(int(first), int(last) + 1))
+    except Exception:
+        ok_existing = False
+    if ok_existing:
+        if old_manifest.get("default_layer") != default_layer:
+            try:
+                with open(man_path, "w", encoding="utf-8") as f:
+                    json.dump(manifest, f, indent=1)
+            except Exception:
+                pass
+        return manifest
+    cli = _cli_path()
+    if not cli or not os.path.isfile(cli):
+        raise RuntimeError("rotoist_cli.exe not found (needed for AOV bundle: %s)" % cli)
+    aov_dir = cache + "/work/aov"
+    shutil.rmtree(aov_dir, ignore_errors=True)
+    os.makedirs(aov_dir, exist_ok=True)
+    cmd = [cli, "pack-aov", "--output", bundle_pat, "--first", str(int(first)), "--last", str(int(last))]
+    for e in entries:
+        cmd += ["--layer", "%s=%s" % (e["layer"], cache + "/" + e["rel"])]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       env=_subprocess_env(), timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError("pack-aov failed (exit %d): %s" % (r.returncode, ((r.stderr or r.stdout or "").strip())[-300:]))
+    with open(man_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=1)
+    return manifest
+
+
+def _configure_aov_reader_group(grp, pat, first, last, manifest, cache):
+    """One reader Group: multi-layer Read_matte -> Matte_rgba (default layer in RGB/A) -> Output1.
+
+    All AOV layers pass through the Expression and Group output so downstream Shuffle nodes can pick any matte."""
     rd = grp.node("Read_matte")
     if rd is None:
         raise RuntimeError("reader group is missing its internal Read")
@@ -3502,40 +3778,94 @@ def _configure_reader_group(grp, pat, first, last, label, cache, item):
             rd["raw"].setValue(True)
     except Exception:
         pass
+    _request_read_reload(rd)
+    sh = grp.node("Matte_rgba")
+    if sh is None:
+        raise RuntimeError("reader group is missing its Matte_rgba Shuffle")
+    layer = str(manifest.get("default_layer") or "")
     try:
-        if nuke.GUI and rd.knob("reload"):
+        if sh.Class() == "Expression":
+            # migrate an older reader group created with Expression -> replace by Shuffle for layered channels
+            with grp:
+                new_sh = nuke.nodes.Shuffle(name="Matte_rgba_new", inputs=[rd])
+            old_name = sh.name()
+            try: nuke.delete(sh)
+            except Exception: pass
+            new_sh.setName(old_name)
+            sh = new_sh
+    except Exception:
+        pass
+    try:
+        _ = rd.channels()
+    except Exception:
+        pass
+    def _apply_shuffle_layer():
+        try:
+            gn = nuke.toNode(grp.fullName())
+            if gn is None:
+                return
+            shn = gn.node("Matte_rgba")
+            if shn is None:
+                return
+            if layer:
+                shn["in"].setValue(layer)
+            shn["out"].setValue("rgba")
+            for ch in ("red", "green", "blue", "alpha"):
+                try:
+                    if shn.knob(ch): shn[ch].setValue(ch)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    if nuke.GUI:
+        try:
+            from PySide6 import QtCore
+            QtCore.QTimer.singleShot(0, lambda: _apply_shuffle_layer())
+        except Exception:
+            _apply_shuffle_layer()
+    else:
+        _apply_shuffle_layer()
+        try:
             rd["reload"].execute()
-    except Exception:
-        pass
-    ex = grp.node("Matte_rgba")
-    if ex is None:
-        raise RuntimeError("reader group is missing its Matte_rgba Expression")
-    try:
-        ex["channel0"].setValue("rgb"); ex["expr0"].setValue("a")
-        ex["channel3"].setValue("alpha"); ex["expr3"].setValue("a")
-    except Exception:
-        pass
+        except Exception:
+            pass
+        _apply_shuffle_layer()
     try:
         grp["tile_color"].setValue(0x1F7A6AFF)
     except Exception:
         pass
     try:
         if grp.knob("label"):
-            grp["label"].setValue("%s · frames %d–%d" % (label, first, last))
+            nlay = len(manifest.get("layers") or [])
+            grp["label"].setValue("%d layer%s \u00b7 frames %d-%d" % (nlay, "" if nlay == 1 else "s", int(first), int(last)))
+    except Exception:
+        pass
+    try:
+        if grp.knob("note"):
+            lines = ["Rotoist AOV bundle: %s" % manifest.get("bundle_rel", "")]
+            lines.append("default layer: %s" % layer)
+            for e in manifest.get("layers") or []:
+                lines.append("  %s  -  %s" % (e.get("layer", ""), e.get("label", "")))
+            grp["note"].setValue("\n".join(lines))
     except Exception:
         pass
     return grp
 
 
-def _create_reader_group(parent, nm, cache):
+def _create_reader_group(parent, nm, cache, pat=None, first=None, last=None):
     with parent:
         grp = nuke.nodes.Group(name=nm)
     with grp:
-        rd = nuke.nodes.Read(name="Read_matte")
-        ex = nuke.nodes.Expression(name="Matte_rgba", inputs=[rd])
-        ex["channel0"].setValue("rgb"); ex["expr0"].setValue("a")
+        if pat:
+            kwargs = {"name": "Read_matte", "file": pat}
+            if first is not None: kwargs["first"] = int(first)
+            if last is not None: kwargs["last"] = int(last)
+            rd = nuke.nodes.Read(**kwargs)
+        else:
+            rd = nuke.nodes.Read(name="Read_matte")
+        ex = nuke.nodes.Shuffle(name="Matte_rgba", inputs=[rd])
         try:
-            ex["channel3"].setValue("alpha"); ex["expr3"].setValue("a")
+            ex["in"].setValue("rgba"); ex["out"].setValue("rgba")
         except Exception:
             pass
         nuke.nodes.Output(name="Output1", inputs=[ex])
@@ -3587,11 +3917,12 @@ def show_in_viewer(node, reader=None):
 
 
 def make_reads(node, quiet=False):
-    """Create/update display-ready matte reader nodes + backdrop in the node's PARENT graph (beside it).
+    """Create/update one AOV-bundle reader Group + backdrop in the node's PARENT graph (beside it).
 
-    Stateless and repeatable: every call re-derives the requested mattes from the current selection/plan and the
-    actual baked files, creates whatever is missing (even if deleted by the artist), updates/reloads existing
-    readers, removes stale readers, and migrates hidden legacy nodes out of the Rotoist Group.
+    The reader's multi-layer Read points to <cache>/work/aov/mattes.####.exr containing every available matte as an
+    RGBA AOV layer (keying hint/quality variants, or Combined + per-object mattes). The default/current matte is shown
+    in RGBA via Matte_rgba; all layers pass through so artists can add a Shuffle node and pick any matte. Stateless and
+    repeatable; removes stale readers (including old per-matte reader groups) and migrates hidden legacy nodes.
     """
     cache = _cache_dir(node)
     if not cache:
@@ -3600,7 +3931,7 @@ def make_reads(node, quiet=False):
             nuke.message("Set a cache folder first.")
         return []
     summary = {"created": 0, "updated": 0, "removed_legacy": 0, "stale": 0, "missing": [], "readers": [], "healed": False,
-               "viewer": False}
+               "viewer": False, "layers": [], "default_layer": "", "bundle": ""}
     try:
         first, last = _baked_span(node, cache)
         parent = _parent_context(node)
@@ -3614,35 +3945,38 @@ def make_reads(node, quiet=False):
         prefix = "Read_%s_" % node.name()
         readers, keep_names = [], set()
         if valid:
+            cur_item = _current_preview_item(node)
+            default_key = cur_item.get("key") if cur_item else None
+            manifest = _ensure_aov_bundle(cache, valid, first, last, default_key)
+            summary["layers"] = [e.get("layer", "") for e in (manifest.get("layers") or [])]
+            summary["default_layer"] = str(manifest.get("default_layer") or "")
+            summary["bundle"] = str(manifest.get("bundle_rel") or "")
+            bundle_pat = cache + "/" + str(manifest.get("bundle_rel") or "work/aov/mattes.####.exr").lstrip("/")
             with parent:
-                for i, it in enumerate(valid):
-                    label = str(it.get("label", "matte"))
-                    pat = cache + "/" + str(it.get("rel", "")).lstrip("/")
-                    want = _reader_name(node, label)
-                    grp = _node_in_parent(parent, want)
-                    action = "updated"
-                    if _is_our_reader(grp):
-                        pass
-                    else:
-                        if grp is not None:
-                            # name taken by an unrelated / legacy node: keep it if referenced, else free the name
-                            try:
-                                grp.setName(_unique_name_in_parent(parent, want + "_legacy"))
-                            except Exception:
-                                want = _unique_name_in_parent(parent, want)
-                                grp = None
-                        nm = want if _node_in_parent(parent, want) is None else _unique_name_in_parent(parent, want)
-                        grp = _create_reader_group(parent, nm, cache)
-                        action = "created"
-                    _configure_reader_group(grp, pat, first, last, label, cache, it)
-                    try:
-                        grp.setXYpos(base_x + 300 + i * 210, base_y - 40)
-                    except Exception:
-                        pass
-                    keep_names.add(grp.name())
-                    readers.append(grp)
-                    summary[action] += 1
-            # remove stale managed readers (outputs no longer requested) in parent
+                want = "Read_%s_Mattes" % node.name()
+                grp = _node_in_parent(parent, want)
+                action = "updated"
+                if _is_our_reader(grp):
+                    pass
+                else:
+                    if grp is not None:
+                        try:
+                            grp.setName(_unique_name_in_parent(parent, want + "_legacy"))
+                        except Exception:
+                            want = _unique_name_in_parent(parent, want)
+                            grp = None
+                    nm = want if _node_in_parent(parent, want) is None else _unique_name_in_parent(parent, want)
+                    grp = _create_reader_group(parent, nm, cache, pat=bundle_pat, first=first, last=last)
+                    action = "created"
+                _configure_aov_reader_group(grp, bundle_pat, first, last, manifest, cache)
+                try:
+                    grp.setXYpos(base_x + 300, base_y - 40)
+                except Exception:
+                    pass
+                keep_names.add(grp.name())
+                readers.append(grp)
+                summary[action] += 1
+            # remove stale managed readers (old per-matte reader groups / renamed duplicates) in parent
             for ch in list(_parent_children(parent)):
                 try:
                     if ch.name().startswith(prefix) and _is_our_reader(ch) and ch.name() not in keep_names:
@@ -3656,11 +3990,12 @@ def make_reads(node, quiet=False):
                 bd = _node_in_parent(parent, bname)
                 if bd is None or bd.Class() != "BackdropNode":
                     bd = nuke.nodes.BackdropNode(name=_unique_name_in_parent(parent, bname))
-                label = "Rotoist cache\n%s\n%s" % (cache, " · ".join(str(it.get("label", "")) for it in valid))
+                labels = [str(e.get("label") or e.get("layer") or "") for e in (manifest.get("layers") or [])]
+                label = "Rotoist AOV bundle\n%s\n%s\nlayers: %s" % (cache, str(manifest.get("bundle_rel") or ""), ", ".join(labels))
                 bd["label"].setValue(label)
                 try:
-                    bd["xpos"].setValue(base_x + 260); bd["ypos"].setValue(base_y - 100)
-                    bd["bdwidth"].setValue(max(360, 210 * max(1, len(readers)) + 80)); bd["bdheight"].setValue(230)
+                    bd["xpos"].setValue(base_x + 260); bd["ypos"].setValue(base_y - 170)
+                    bd["bdwidth"].setValue(520); bd["bdheight"].setValue(230)
                     bd["tile_color"].setValue(0x3A3A3AFF)
                 except Exception:
                     pass
@@ -3681,23 +4016,33 @@ def make_reads(node, quiet=False):
                     nuke.delete(bd)
             except Exception:
                 pass
+            try:
+                shutil.rmtree(cache + "/work/aov", ignore_errors=True)
+            except Exception:
+                pass
         if quiet:
             if readers or legacy_removed:
                 try:
-                    nuke.tprint("[Rotoist] Create Reads: %d reader(s) ready for %s%s" % (
-                        len(readers), node.name(), (" (cleaned %d legacy)" % legacy_removed) if legacy_removed else ""))
+                    nuke.tprint("[Rotoist] Create Reads: %d reader(s) ready for %s (%d layer%s)%s" % (
+                        len(readers), node.name(), len(summary.get("layers") or []),
+                        "" if len(summary.get("layers") or []) == 1 else "s",
+                        (" (cleaned %d legacy)" % legacy_removed) if legacy_removed else ""))
                 except Exception:
                     pass
             return readers
-        msg = "Create Reads: created %d, updated %d reader%s" % (summary["created"], summary["updated"], "" if (summary["created"] + summary["updated"]) == 1 else "s")
+        msg = "Create Reads: created %d, updated %d reader%s (%d layer%s)" % (
+            summary["created"], summary["updated"], "" if (summary["created"] + summary["updated"]) == 1 else "s",
+            len(summary.get("layers") or []), "" if len(summary.get("layers") or []) == 1 else "s")
+        if summary["layers"]:
+            msg += ": " + ", ".join(summary["layers"])
         if summary["removed_legacy"]:
-            msg += " · cleaned %d legacy node%s" % (summary["removed_legacy"], "" if summary["removed_legacy"] == 1 else "s")
+            msg += " \u00b7 cleaned %d legacy node%s" % (summary["removed_legacy"], "" if summary["removed_legacy"] == 1 else "s")
         if summary["stale"]:
-            msg += " · removed %d stale" % summary["stale"]
+            msg += " \u00b7 removed %d stale" % summary["stale"]
         if summary["viewer"]:
-            msg += " · shown in Viewer"
+            msg += " \u00b7 shown in Viewer"
         if missing:
-            msg += " · missing: " + ", ".join(missing)
+            msg += " \u00b7 missing: " + ", ".join(missing)
         _status(node, msg, log=True)
         if not readers:
             nuke.message("No baked Rotoist mattes found yet under:\n%s/out\n\nPress Run Rotoist first." % cache)
