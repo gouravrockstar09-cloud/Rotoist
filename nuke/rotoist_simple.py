@@ -652,7 +652,9 @@ HELP_HTML = """
 <b>2.</b> Set <b>cache folder</b> — everything is created there: <i>plate/, analysis/, work/, out/, logs/</i>.<br>
 <b>3.</b> Press <b>Select objects…</b>: auto-detect candidates or click/box objects in the Selector window, choose
 <b>Combined</b> and/or <b>Separate per object</b> mattes, then press <i>Next</i>. Blue/green screen? The Selector asks
-<i>Key the screen (CorridorKey)</i> or <i>Separate mattes</i>; you can also set <b>chroma keyer</b> manually to
+<i>Key the screen (CorridorKey)</i> or <i>Separate mattes</i>; after choosing Key the screen, use the
+<b>CorridorKey hint</b> buttons in the keying bar (<i>No hint</i> / <i>Chroma hint</i> / <i>Subject hint</i>) to add or
+change a hint. You can also set <b>chroma keyer</b> manually to
 <i>CorridorKey (key screen)</i> (no hint), <i>CorridorKey + chroma hint</i> (automated rough foreground hint from the
 screen colour) or <i>CorridorKey + subject hint</i> (automatically detected subject hint: SAM mask hint in Rough,
 ViTMatte → CorridorKey in Standard/Best) and press Run directly. Keying modes auto-detect the frames containing the
@@ -1408,13 +1410,15 @@ def select_objects(node):
         def _on_save(res):
             sel = res["selection"]
             _apply_selection(node, sel, res["plan"], res.get("quality", "Standard"))
-            if chroma_mode != "auto":
-                # keep the manual selector coherent with what was actually saved in the Selector
-                if (sel.get("green_screen") or {}).get("enabled"):
-                    label = _HINT_TO_LABEL.get(_selection_hint(sel), "CorridorKey (key screen)")
-                else:
-                    label = "Separate mattes"
-                _set_chroma_keyer_label(node, label)
+            # keep the manual selector coherent with what was actually saved in the Selector. A hint chosen
+            # in the Selector's keying bar (even when the node was Auto) becomes the explicit hint preset.
+            keying = bool((sel.get("green_screen") or {}).get("enabled"))
+            saved_hint = _selection_hint(sel) if keying else "none"
+            if keying:
+                if chroma_mode != "auto" or saved_hint in ("chroma", "subject"):
+                    _set_chroma_keyer_label(node, _HINT_TO_LABEL.get(saved_hint, "CorridorKey (key screen)"))
+            elif chroma_mode != "auto":
+                _set_chroma_keyer_label(node, "Separate mattes")
 
         try:
             quality_label = str(node["quality"].value())

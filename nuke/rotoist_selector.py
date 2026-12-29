@@ -933,6 +933,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             if self.chroma_mode not in ("auto", "key", "key_chroma", "key_subject", "objects"):
                 self.chroma_mode = "auto"
             self.default_hint = {"key": "none", "key_chroma": "chroma", "key_subject": "subject"}.get(self.chroma_mode, "none")
+            self._key_hint = self.default_hint      # remembered "no hint" / "chroma" / "subject" for the keying button
             self._build_ui()
             self._refresh_all()
             # if a chroma-key background is detected: ask Key screen vs Separate mattes; otherwise auto-detect objects
@@ -966,23 +967,51 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
                 "QLabel { color:#e8eef5; }"
                 "QPushButton { padding:4px 10px; }"
                 "QPushButton:checked { background:#2e6fa8; color:white; font-weight:600; }")
-            cl = QtWidgets.QHBoxLayout(self.chroma_bar)
+            cl = QtWidgets.QVBoxLayout(self.chroma_bar)
             cl.setContentsMargins(8, 5, 8, 5)
+            cl.setSpacing(4)
+            crow = QtWidgets.QHBoxLayout()
             self.lbl_chroma = QtWidgets.QLabel("")
-            cl.addWidget(self.lbl_chroma)
-            cl.addStretch(1)
+            crow.addWidget(self.lbl_chroma)
+            crow.addStretch(1)
             self.btn_mode_sep = QtWidgets.QPushButton("Separate mattes (select objects)")
             self.btn_mode_sep.setCheckable(True)
-            self.btn_mode_sep.setToolTip("Select the objects to extract as separate mattes — chroma background is ignored.")
+            self.btn_mode_sep.setToolTip("Select the objects to extract as separate mattes - chroma background is ignored.")
             self.btn_mode_key = QtWidgets.QPushButton("Key the screen (CorridorKey)")
             self.btn_mode_key.setCheckable(True)
-            self.btn_mode_key.setToolTip("Key the whole frame with CorridorKey (no objects needed) — Combined matte only.")
+            self.btn_mode_key.setToolTip("Key the whole frame with CorridorKey (no objects needed) - Combined matte only. "
+                                         "Use the hint row below to guide CorridorKey (No hint / Chroma hint / Subject hint).")
             self.mode_group = QtWidgets.QButtonGroup(self)
             self.mode_group.setExclusive(True)
             self.mode_group.addButton(self.btn_mode_sep)
             self.mode_group.addButton(self.btn_mode_key)
-            cl.addWidget(self.btn_mode_sep)
-            cl.addWidget(self.btn_mode_key)
+            crow.addWidget(self.btn_mode_sep)
+            crow.addWidget(self.btn_mode_key)
+            cl.addLayout(crow)
+            hrow = QtWidgets.QHBoxLayout()
+            hrow.setSpacing(6)
+            self.lbl_hint_choose = QtWidgets.QLabel("CorridorKey hint:")
+            hrow.addWidget(self.lbl_hint_choose)
+            self.btn_hint_none = QtWidgets.QPushButton("No hint")
+            self.btn_hint_none.setCheckable(True)
+            self.btn_hint_none.setToolTip("Plain CorridorKey whole-frame keying - no hint.")
+            self.btn_hint_chroma = QtWidgets.QPushButton("Chroma hint")
+            self.btn_hint_chroma.setCheckable(True)
+            self.btn_hint_chroma.setToolTip("Guide CorridorKey with an automated rough foreground hint matte computed per frame "
+                                            "from the detected screen colour (hint quality 0.60).")
+            self.btn_hint_subject = QtWidgets.QPushButton("Subject hint")
+            self.btn_hint_subject.setCheckable(True)
+            self.btn_hint_subject.setToolTip("Guide CorridorKey with an automatically detected subject hint from the reference frame "
+                                             "(Rough = SAM mask hint, quality 0.75; Standard/Best = ViTMatte -> CorridorKey, quality 0.90). "
+                                             "Use 'Try next hint candidate' to cycle subjects.")
+            hrow.addWidget(self.btn_hint_none)
+            hrow.addWidget(self.btn_hint_chroma)
+            hrow.addWidget(self.btn_hint_subject)
+            self.lbl_hint_note = QtWidgets.QLabel("optional - guides CorridorKey")
+            self.lbl_hint_note.setStyleSheet("color:#8aa4bd;")
+            hrow.addWidget(self.lbl_hint_note)
+            hrow.addStretch(1)
+            cl.addLayout(hrow)
             self.chroma_bar.setVisible(False)
             left.addWidget(self.chroma_bar)
             self.canvas = Canvas(session.image_path)
@@ -1135,8 +1164,11 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             self.chk_overlay.toggled.connect(lambda v: self._set_overlay(v))
             self.chk_green.toggled.connect(self._green_toggled)
             self.btn_mode_sep.clicked.connect(lambda: self._apply_screen_mode(False))
-            self.btn_mode_key.clicked.connect(lambda: self._apply_screen_mode(True, hint=self.default_hint))
-            self.btn_force_key.clicked.connect(lambda: self._apply_screen_mode(True))
+            self.btn_mode_key.clicked.connect(self._key_button_clicked)
+            self.btn_force_key.clicked.connect(lambda: self._apply_screen_mode(True, hint=self._key_hint))
+            self.btn_hint_none.clicked.connect(lambda: self._pick_hint("none"))
+            self.btn_hint_chroma.clicked.connect(lambda: self._pick_hint("chroma"))
+            self.btn_hint_subject.clicked.connect(lambda: self._pick_hint("subject"))
             self.btn_hint_pick.clicked.connect(self._next_hint_candidate)
             self.chk_combined.toggled.connect(self._combined_toggled)
             self.chk_separate.toggled.connect(self._separate_toggled)
@@ -1210,6 +1242,13 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
                 self.btn_force_key.setVisible((not detected) and (not gs))
             except Exception:
                 pass
+            hint_btns = {"none": self.btn_hint_none, "chroma": self.btn_hint_chroma, "subject": self.btn_hint_subject}
+            for hname, hb in hint_btns.items():
+                hb.blockSignals(True)
+                hb.setChecked(bool(gs and hint_on == hname))
+                hb.blockSignals(False)
+            if gs:
+                self._key_hint = hint_on if hint_on in ("none", "chroma", "subject") else "none"
             for _c, _v in ((self.chk_combined, bool(session.combined or gs)),
                            (self.chk_separate, bool(session.separate and not gs))):
                 _c.blockSignals(True)
@@ -1301,7 +1340,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             box.setWindowTitle("Rotoist — Chroma key detected")
             box.setIcon(QtWidgets.QMessageBox.Question)
             box.setText("Chroma key background detected (%s screen, ~%.0f%% of the frame)." % (ktxt, cfrac * 100.0))
-            box.setInformativeText("What do you want to do?")
+            box.setInformativeText("What do you want to do?\n(You can add a Chroma hint or Subject hint in the keying bar after choosing Key the screen.)")
             b_key = box.addButton("Key the screen (CorridorKey)", QtWidgets.QMessageBox.AcceptRole)
             b_sep = box.addButton("Separate mattes (select objects)", QtWidgets.QMessageBox.RejectRole)
             box.setDefaultButton(b_key)
@@ -1309,14 +1348,29 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             keying = box.clickedButton() is b_key
             self._apply_screen_mode(keying, from_prompt=True)
 
+        def _key_button_clicked(self):
+            hint = self._key_hint if self._key_hint in ("none", "chroma", "subject") else self.default_hint
+            self._apply_screen_mode(True, hint=hint)
+
+        def _pick_hint(self, hint):
+            """Hint buttons in the chroma bar: pick no / chroma / subject hint, entering keying mode if needed."""
+            if self._busy:
+                self._refresh_all()
+                return
+            hint = hint if hint in ("none", "chroma", "subject") else "none"
+            if session.use_green_screen and session.hint_mode == hint:
+                self._refresh_all()
+                return
+            self._apply_screen_mode(True, hint=hint)
+
         def _apply_screen_mode(self, keying, from_prompt=False, hint="none"):
             if self._busy:
                 return
             keying = bool(keying)
-            if session.use_green_screen == keying and not from_prompt:
+            hint = hint if hint in ("none", "chroma", "subject") else "none"
+            if (session.use_green_screen == keying) and (not from_prompt) and ((not keying) or (session.hint_mode == hint)):
                 self._refresh_all()
                 return
-            hint = hint if hint in ("none", "chroma", "subject") else "none"
             session.set_green_screen(keying)
             session.set_hint_mode(hint if keying else "none")
             if keying:

@@ -1101,6 +1101,285 @@ def after_subject_hint_flow(gh):
     except Exception:
         log("after_subject_hint_flow EXC\n" + traceback.format_exc())
         check("after_subject_hint_flow exception", False, traceback.format_exc().splitlines()[-1][:160])
+    QtCore.QTimer.singleShot(300, begin_hintbar_flow)
+
+
+# ============================================================================================
+# phase 6: Selector keying-bar hint buttons (Auto detect -> Key the screen -> No/Chroma/Subject hint)
+# ============================================================================================
+def begin_hintbar_flow():
+    try:
+        import rotoist_simple
+        r = nuke.nodes.Read()
+        r["file"].setValue(TMP + "/plate/chroma.####.png")
+        r["first"].setValue(1); r["last"].setValue(5)
+        gb = rotoist_simple.create(connect_selected=False)
+        gb.setName("RotoistHintBar", uncollide=True)
+        gb.setInput(0, r)
+        gb["range_first"].setValue(1); gb["range_last"].setValue(5); gb["ref_frame"].setValue(1)
+        gb["cache_dir"].setValue(CACHE + "_hintbar")
+        refs["hb_node"] = gb
+        nuke.frame(3)
+        refs["hb"] = {"prompt_seen": 0, "state": 0, "dlg": None, "err": "", "ticks": 0}
+        refs["hb_busy"] = False
+        t = QtCore.QTimer()
+        t.setInterval(150)
+        t.timeout.connect(driver9)
+        timers["driver9"] = t
+        t.start()
+        rotoist_simple.select_objects(gb)
+        try:
+            t.stop()
+        except Exception:
+            pass
+        after_hintbar_save(gb)
+    except Exception:
+        log("hintbar_flow EXC\n" + traceback.format_exc())
+        check("hintbar_flow exception", False, traceback.format_exc().splitlines()[-1][:160])
+        finish()
+
+
+def hintbar_state(dlg):
+    return {
+        "use_gs": bool(dlg.session.use_green_screen), "hint_mode": str(dlg.session.hint_mode),
+        "mode_key": bool(dlg.btn_mode_key.isChecked()), "mode_sep": bool(dlg.btn_mode_sep.isChecked()),
+        "bar_visible": bool(dlg.chroma_bar.isVisible()),
+        "hint_none": bool(dlg.btn_hint_none.isChecked()), "hint_chroma": bool(dlg.btn_hint_chroma.isChecked()),
+        "hint_subject": bool(dlg.btn_hint_subject.isChecked()),
+        "hint_btns_visible": bool(dlg.btn_hint_none.isVisible() and dlg.btn_hint_chroma.isVisible() and dlg.btn_hint_subject.isVisible()),
+        "lbl_chroma": str(dlg.lbl_chroma.text()), "lbl_keying": str(dlg.lbl_keying.text()),
+        "lbl_hint_visible": bool(dlg.lbl_hint.isVisible()), "lbl_hint": str(dlg.lbl_hint.text()),
+        "pick_visible": bool(dlg.btn_hint_pick.isVisible()), "cands": len(dlg.session.candidates or []),
+        "has_hint_obj": bool(dlg.session.hint_object), "table_enabled": bool(dlg.obj_table.isEnabled()),
+        "comb_checked": bool(dlg.chk_combined.isChecked()), "comb_enabled": bool(dlg.chk_combined.isEnabled()),
+        "sep_checked": bool(dlg.chk_separate.isChecked()), "next_enabled": bool(dlg.btn_next.isEnabled()),
+        "status": str(dlg.lbl_status1.text()),
+    }
+
+
+def driver9():
+    if refs.get("hb_busy"):
+        return
+    rec = refs["hb"]
+    dlg = rec.get("dlg") or find_dialog()
+    if handle_prompt(rec):
+        return
+    if dlg is None:
+        return
+    rec["dlg"] = dlg
+    refs["hb_busy"] = True
+    try:
+        st = rec.get("state", 0)
+        if st == 0:
+            rec["ticks"] = rec.get("ticks", 0) + 1
+            if dlg._busy:
+                return
+            if not (rec.get("prompt_seen") and dlg.session.use_green_screen):
+                if rec["ticks"] < 30:
+                    return
+            rec["settled"] = rec.get("settled", 0) + 1
+            if rec["settled"] < 2:
+                return
+            rec["state"] = 1
+            rec["initial"] = hintbar_state(dlg)
+            # switch to Separate mattes -> hint buttons visible but unchecked
+            dlg.btn_mode_sep.click()
+            rec["separate"] = hintbar_state(dlg)
+            # clicking Chroma hint from Separate mattes enters keying with chroma hint in one click
+            dlg.btn_hint_chroma.click()
+            rec["sep_to_chroma"] = hintbar_state(dlg)
+            dlg.btn_next.click()
+            rec["stack_chroma"] = int(dlg.stack.currentIndex())
+            rec["plan_chroma"] = dlg.plan_view.toPlainText()
+            dlg.btn_back.click()
+        elif st == 1:
+            rec["state"] = 2
+            dlg.btn_hint_subject.click()      # runs SAM auto-detect synchronously
+            rec["subject"] = hintbar_state(dlg)
+            ho = dlg.session.hint_object or {}
+            rec["subject"]["hint_label"] = str(ho.get("label") or "")
+            rec["subject"]["hint_cat"] = str(ho.get("category") or "")
+            dlg.btn_next.click()
+            rec["stack_subject"] = int(dlg.stack.currentIndex())
+            rec["plan_subject"] = dlg.plan_view.toPlainText()
+            dlg.btn_back.click()
+        elif st == 2:
+            rec["state"] = 3
+            dlg.btn_hint_none.click()
+            rec["none"] = hintbar_state(dlg)
+            dlg.btn_next.click()
+            rec["stack_none"] = int(dlg.stack.currentIndex())
+            rec["plan_none"] = dlg.plan_view.toPlainText()
+            dlg.btn_back.click()
+        elif st == 3:
+            rec["state"] = 4
+            dlg.btn_hint_chroma.click()
+            rec["final_chroma"] = hintbar_state(dlg)
+            dlg.btn_next.click()
+            rec["stack_final"] = int(dlg.stack.currentIndex())
+            rec["plan_final"] = dlg.plan_view.toPlainText()
+            dlg.btn_save.click()
+            try:
+                timers["driver9"].stop()
+            except Exception:
+                pass
+    except Exception:
+        rec["err"] = traceback.format_exc()
+        try:
+            timers["driver9"].stop()
+        except Exception:
+            pass
+        try:
+            dlg.reject()
+        except Exception:
+            pass
+    finally:
+        refs["hb_busy"] = False
+
+
+def after_hintbar_save(gb):
+    try:
+        rec = refs["hb"]
+        ini = rec.get("initial") or {}
+        sep = rec.get("separate") or {}
+        s2c = rec.get("sep_to_chroma") or {}
+        sub = rec.get("subject") or {}
+        non = rec.get("none") or {}
+        fin = rec.get("final_chroma") or {}
+        sel = json.loads(str(gb["selection_json"].value() or "{}"))
+        pj = json.loads(str(gb["plan_json"].value() or "{}"))
+        o = (pj.get("objects") or [{}])[0]
+        pl = o.get("pipeline") or {}
+        check("CF21 auto-detected chroma key: after Key the screen the keying bar shows No hint / Chroma hint / Subject hint and starts with No hint checked",
+              rec.get("err") == "" and rec.get("prompt_seen") == 1 and ini.get("use_gs") and ini.get("mode_key")
+              and ini.get("bar_visible") and ini.get("hint_btns_visible") and ini.get("hint_mode") == "none"
+              and ini.get("hint_none") and not ini.get("hint_chroma") and not ini.get("hint_subject"),
+              "initial=%s err=%s" % (ini, (rec.get("err") or "")[-160:]))
+        check("CF22 Separate mattes unchecks hint buttons; clicking Chroma hint enters keying + chroma hint (UI, plan, labels) in one click",
+              (not sep.get("use_gs")) and sep.get("bar_visible") and sep.get("hint_btns_visible")
+              and not sep.get("hint_none") and not sep.get("hint_chroma") and not sep.get("hint_subject")
+              and s2c.get("use_gs") and s2c.get("mode_key") and s2c.get("hint_mode") == "chroma"
+              and s2c.get("hint_chroma") and not s2c.get("hint_none") and not s2c.get("hint_subject")
+              and "+ chroma hint" in s2c.get("lbl_chroma", "") and "auto chroma hint" in s2c.get("lbl_keying", "")
+              and s2c.get("lbl_hint_visible") and "Auto hint" in s2c.get("lbl_hint", "") and not s2c.get("pick_visible")
+              and not s2c.get("table_enabled") and s2c.get("comb_checked") and not s2c.get("comb_enabled")
+              and rec.get("stack_chroma") == 1 and "CorridorKey (auto chroma hint)" in rec.get("plan_chroma", "")
+              and "Combined matte" in rec.get("plan_chroma", "") and "Separate matte per object" not in rec.get("plan_chroma", ""),
+              "sep=%s s2c=%s plan_ok=%s" % (sep, s2c, "CorridorKey (auto chroma hint)" in rec.get("plan_chroma", "")))
+        check("CF23 clicking Subject hint switches live to auto subject hint (SAM auto-detect, subject label, pick button, plan)",
+              sub.get("use_gs") and sub.get("mode_key") and sub.get("hint_mode") == "subject" and sub.get("hint_subject")
+              and not sub.get("hint_none") and not sub.get("hint_chroma") and sub.get("has_hint_obj")
+              and sub.get("hint_label") and "+ subject hint" in sub.get("lbl_chroma", "")
+              and "auto subject hint" in sub.get("lbl_keying", "") and sub.get("lbl_hint_visible")
+              and "Auto hint subject" in sub.get("lbl_hint", "") and sub.get("hint_label") in sub.get("lbl_hint", "")
+              and sub.get("pick_visible") and rec.get("stack_subject") == 1
+              and "CorridorKey (auto subject hint)" in rec.get("plan_subject", "")
+              and "Combined matte" in rec.get("plan_subject", ""),
+              "subject=%s plan_ok=%s" % (sub, "CorridorKey (auto subject hint)" in rec.get("plan_subject", "")))
+        check("CF24 clicking No hint switches back to plain CorridorKey keying (no hint labels/pick button, plan no-hint)",
+              non.get("use_gs") and non.get("mode_key") and non.get("hint_mode") == "none" and non.get("hint_none")
+              and not non.get("hint_chroma") and not non.get("hint_subject") and "+ chroma hint" not in non.get("lbl_chroma", "")
+              and "+ subject hint" not in non.get("lbl_chroma", "") and not non.get("lbl_hint_visible")
+              and not non.get("pick_visible") and "auto chroma hint" not in non.get("lbl_keying", "")
+              and "auto subject hint" not in non.get("lbl_keying", "") and rec.get("stack_none") == 1
+              and "CorridorKey (no hint)" in rec.get("plan_none", "")
+              and "Combined matte" in rec.get("plan_none", ""),
+              "none=%s plan_ok=%s" % (non, "CorridorKey (no hint)" in rec.get("plan_none", "")))
+        check("CF25 saving Chroma hint chosen in the Selector (node was Auto) stores hint chroma + synced node preset and auto-chroma plan",
+              fin.get("use_gs") and fin.get("hint_mode") == "chroma" and fin.get("hint_chroma")
+              and rec.get("stack_final") == 1 and "CorridorKey (auto chroma hint)" in rec.get("plan_final", "")
+              and "Combined matte" in rec.get("plan_final", "")
+              and sel.get("reference_frame") == 3 and (sel.get("green_screen") or {}).get("enabled") is True
+              and (sel.get("green_screen") or {}).get("hint") == "chroma" and "hint_object" not in sel
+              and pl.get("prompt") == "autohint" and pl.get("refiner") == "corridorkey"
+              and abs(float(pl.get("hint_quality", 0.0)) - 0.60) < 1e-6
+              and str(gb["chroma_keyer"].value()) == "CorridorKey + chroma hint"
+              and "green-screen key" in str(gb["selection_summary"].value()),
+              "fin=%s sel=%s knob=%s pl=%s" % (fin, sel.get("green_screen"), gb["chroma_keyer"].value(), pl))
+    except Exception:
+        log("after_hintbar_save EXC\n" + traceback.format_exc())
+        check("after_hintbar_save exception", False, traceback.format_exc().splitlines()[-7:][:1])
+        finish()
+        return
+    QtCore.QTimer.singleShot(300, begin_hintbar_reopen)
+
+
+def begin_hintbar_reopen():
+    try:
+        import rotoist_simple
+        gb = refs["hb_node"]
+        refs["hb2"] = {"prompt_seen": 0, "state": 0, "dlg": None, "err": ""}
+        refs["hb2_busy"] = False
+        t = QtCore.QTimer()
+        t.setInterval(120)
+        t.timeout.connect(driver10)
+        timers["driver10"] = t
+        t.start()
+        rotoist_simple.select_objects(gb)      # reopened in synced manual chroma-hint preset: no prompt
+        try:
+            t.stop()
+        except Exception:
+            pass
+        after_hintbar_reopen(gb)
+    except Exception:
+        log("hintbar_reopen EXC\n" + traceback.format_exc())
+        check("hintbar_reopen exception", False, traceback.format_exc().splitlines()[-1][:160])
+        finish()
+
+
+def driver10():
+    if refs.get("hb2_busy"):
+        return
+    rec = refs["hb2"]
+    dlg = rec.get("dlg") or find_dialog()
+    if handle_prompt(rec):
+        return
+    if dlg is None:
+        return
+    rec["dlg"] = dlg
+    refs["hb2_busy"] = True
+    try:
+        if rec.get("state", 0) == 0:
+            if dlg._busy:
+                return
+            rec["settled"] = rec.get("settled", 0) + 1
+            if rec["settled"] < 2:
+                return
+            rec["state"] = 1
+            rec["view"] = hintbar_state(dlg)
+            try:
+                timers["driver10"].stop()
+            except Exception:
+                pass
+            dlg.reject()
+    except Exception:
+        rec["err"] = traceback.format_exc()
+        try:
+            timers["driver10"].stop()
+        except Exception:
+            pass
+        try:
+            dlg.reject()
+        except Exception:
+            pass
+    finally:
+        refs["hb2_busy"] = False
+
+
+def after_hintbar_reopen(gb):
+    try:
+        rec = refs["hb2"]
+        v = rec.get("view") or {}
+        check("CF26 reopening the saved selection in the synced CorridorKey + chroma hint preset: no prompt, Chroma hint button checked",
+              rec.get("err") == "" and rec.get("prompt_seen") == 0 and v.get("use_gs") and v.get("hint_mode") == "chroma"
+              and v.get("mode_key") and v.get("hint_chroma") and not v.get("hint_none") and not v.get("hint_subject")
+              and v.get("bar_visible") and v.get("hint_btns_visible") and "+ chroma hint" in v.get("lbl_chroma", "")
+              and "auto chroma hint" in v.get("lbl_keying", "") and v.get("lbl_hint_visible")
+              and not v.get("pick_visible") and not v.get("table_enabled") and v.get("next_enabled"),
+              "view=%s prompt=%s err=%s" % (v, rec.get("prompt_seen"), (rec.get("err") or "")[-160:]))
+    except Exception:
+        log("after_hintbar_reopen EXC\n" + traceback.format_exc())
+        check("after_hintbar_reopen exception", False, traceback.format_exc().splitlines()[-1][:160])
     finish()
 
 
