@@ -26,13 +26,18 @@ struct ChromaInfo {
 
 // Detect a green/blue chroma screen on a full-resolution RGB float image (whole-frame region detector:
 // 640 px preview, dark bars ignored, adaptive saturation floor, green 62-178 / blue 172-268 hue bands,
-// blue/green excess, border/side/coverage/largest-component scoring + partial pale-backdrop rule).
+// blue/green excess, border/side/coverage/largest-component scoring). Two colour profiles are evaluated:
+//   * general: large coherent green/blue screens (existing coverage/border rules);
+//   * pale backdrop: strict bright/moderately saturated blue/green (sat >= 0.14, excess >= 0.04, val >= 0.35),
+//     accepting a small coherent component touching the frame border down to ~0.08% coverage (grey-blue
+//     clothing/hats are excluded by the saturation/excess thresholds).
 ChromaInfo detectChromaScreen(const float* rgb, int w, int h);
 
 // Build a full-resolution CorridorKey foreground hint matte (1 = keep/foreground, 0 = screen) for one frame.
 // Detection runs on the frame; when no screen is detected the hint is all-foreground (1.0). When detected, the
-// screen mask (same colour rules + morphology) is limited to coherent components (touching the frame border or
-// >= 8% of the frame), softened (3x3) and bilinearly upsampled to full resolution. Returns the frame's info.
+// screen mask uses the winning colour profile's rules (strict pale mask for pale backdrops so grey-blue hats stay
+// foreground), is limited to coherent components (touching the frame border or >= 5% of the frame for pale /
+// >= 8% general), softened (3x3) and bilinearly upsampled to full resolution. Returns the frame's info.
 ChromaInfo buildChromaHint(const float* rgb, int w, int h, std::vector<float>& hint);
 
 } // namespace rotoist

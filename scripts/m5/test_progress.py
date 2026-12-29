@@ -113,6 +113,89 @@ def main():
           and not di.get("detected"),
           "pale=%s frac=%.2f border=%.2f conf=%.2f | dark=%s key=%s" % (si.get("key"), si.get("fraction", 0), si.get("border_fraction", 0), si.get("confidence", 0),
                                                                     di.get("detected"), di.get("candidate_key")))
+    # pale-backdrop profile: small/tiny edge-touching slivers must be detected; grey-blue hat-like object and
+    # a pale patch not touching the frame edge must not (this is the 6-43 frame-range fix)
+    small = _grad(_mk([0.50, 0.47, 0.45]), 0.08)
+    small[0:26, 150:162] = [0.58, 0.69, 0.77]        # ~0.54% pale-blue sliver on the top border
+    tiny = _grad(_mk([0.50, 0.47, 0.45]), 0.08)
+    tiny[0:16, 200:210] = [0.58, 0.69, 0.77]         # ~0.28% tiny pale-blue sliver on the top border
+    mid = _grad(_mk([0.50, 0.47, 0.45]), 0.08)
+    mid[40:80, 140:180] = [0.58, 0.69, 0.77]         # ~2.8% pale-blue patch not touching any frame edge
+    hat = _grad(_mk([0.50, 0.47, 0.45]), 0.08)
+    hat[0:30, 80:170] = [0.42, 0.44, 0.47]           # ~5.2% grey-blue beanie-like object at the top border
+    sm = A._detect_green_screen(_u8(small)); ti = A._detect_green_screen(_u8(tiny))
+    mi = A._detect_green_screen(_u8(mid)); hi = A._detect_green_screen(_u8(hat))
+    check("CH6 pale-backdrop profile: small/tiny edge slivers detect; centred pale patch and grey-blue hat-like object do not",
+          sm.get("detected") and sm.get("key") == "blue" and ti.get("detected") and ti.get("key") == "blue"
+          and not mi.get("detected") and not hi.get("detected"),
+          "small=%s %.4f | tiny=%s %.4f | mid=%s | hat=%s key=%s cand=%s" % (
+              sm.get("detected"), sm.get("fraction", 0), ti.get("detected"), ti.get("fraction", 0),
+              mi.get("detected"), hi.get("detected"), hi.get("key"), hi.get("candidate_key")))
+    # CH7: native C++ scan-chroma parity + auto-chroma hint mask (pale sliver = screen/0, grey-blue hat = foreground/1)
+    import shutil
+    import subprocess
+    from PIL import Image
+    seqdir = os.path.join(M5, "chroma_cli_seq")
+    hintdir = os.path.join(M5, "chroma_cli_hint")
+    for d in (seqdir, hintdir):
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, exist_ok=True)
+    rng2 = np.random.default_rng(7)
+    py_det = []
+    for f in range(14):
+        a = _grad(_mk([0.50, 0.47, 0.45], h=360, w=640), 0.10)
+        a[300:, :] = [0.44, 0.41, 0.38]
+        yy2, xx2 = np.mgrid[0:360, 0:640]
+        body = ((xx2 - 300) / 100.0) ** 2 + ((yy2 - 260) / 150.0) ** 2 <= 1
+        a[body] = [0.62, 0.42, 0.28]
+        a[0:46, 210:380] = [0.42, 0.44, 0.47]          # grey-blue knit hat touching the top border
+        a[0:46, 210:380] += rng2.normal(0, 0.004, (46, 170, 3))
+        if 2 <= f <= 11:                                # pale-blue backdrop sliver: tiny -> large -> tiny
+            k = min(f - 2, 11 - f)
+            u = min(1.0, k / 2.0)
+            pw = int(round(14 + 36 * u))
+            ph = int(round(56 + 84 * u))
+            a[0:ph, 450:450 + pw] = [0.58, 0.69, 0.77]
+        rgb = _u8(a)
+        Image.fromarray(rgb).save(os.path.join(seqdir, "f.%04d.png" % f))
+        if A._detect_green_screen(rgb).get("detected"):
+            py_det.append(f)
+    cli = os.path.join(ROOT, "build", "core", "bin", "Release", "rotoist_cli.exe")
+    if not os.path.isfile(cli):
+        cli = os.path.join(ROOT, "dist", "ofx", "Rotoist.ofx.bundle", "Contents", "Win64", "rotoist_cli.exe")
+    data = {}
+    rc = -1
+    try:
+        rr = subprocess.run([cli, "scan-chroma", "--sequence", os.path.join(seqdir, "f.%04d.png"),
+                             "--first", "0", "--last", "13", "--hint-out", os.path.join(hintdir, "hint.####.png")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        rc = rr.returncode
+        rlines = [ln for ln in (rr.stdout or "").splitlines() if ln.strip()]
+        data = json.loads(rlines[-1]) if rlines else {}
+    except Exception as exc:
+        data = {"error": str(exc)}
+    def _hint(f):
+        im = Image.open(os.path.join(hintdir, "hint.%04d.png" % f))
+        arr = np.asarray(im).astype(np.float32)
+        return arr / (65535.0 if arr.max() > 255 else 255.0)
+    try:
+        h0 = _hint(0)
+        h7 = _hint(7)
+        hint_ok = (float(h0.mean()) > 0.999 and float(h7[8:38, 225:365].mean()) > 0.95
+                   and float(h7[10:130, 456:494].mean()) < 0.05)
+        hint_detail = "f0=%.3f hat=%.3f backdrop=%.3f" % (float(h0.mean()), float(h7[8:38, 225:365].mean()),
+                                                         float(h7[10:130, 456:494].mean()))
+    except Exception as exc:
+        hint_ok = False
+        hint_detail = "hint read error: %s" % exc
+    det_c = [int(x) for x in (data.get("detected_frames") or [])]
+    kr_c = data.get("keying_range") or {}
+    check("CH7 C++ scan-chroma + hint mask: pale sliver frames 2-11 detected (Python via image data), grey-blue hat kept foreground",
+          rc == 0 and det_c == list(range(2, 12)) and py_det == det_c
+          and int(kr_c.get("first", -1)) == 2 and int(kr_c.get("last", -1)) == 11
+          and data.get("key") == "blue" and hint_ok,
+          "rc=%s cpp=%s py=%s range=%s..%s key=%s | %s" % (rc, det_c, py_det, kr_c.get("first"), kr_c.get("last"),
+                                                          data.get("key"), hint_detail))
 
     # ---- auto-tune configuration
     ch = obj("character", "character", 2.9, 0.04, 0.03)

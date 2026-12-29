@@ -530,6 +530,33 @@ def _make_seq_png(dirpath, frames_screen, n=6, w=640, h=360):
                     ",".join(str(x) for x in frames_screen), str(n), str(w), str(h)], check=True, timeout=60)
 
 
+def _make_pale_seq_png(dirpath, first_screen, last_screen, n=14, w=640, h=360):
+    """Synthetic pale-blue backdrop sliver growing from the top edge and shrinking back; a grey-blue
+    knit-hat-like object touches the top edge on every frame (must never be detected as chroma)."""
+    os.makedirs(dirpath, exist_ok=True)
+    code = (
+        "import sys, os\n"
+        "from PIL import Image, ImageDraw\n"
+        "d=sys.argv[1]; a=int(sys.argv[2]); b=int(sys.argv[3]); n=int(sys.argv[4]); w=int(sys.argv[5]); h=int(sys.argv[6])\n"
+        "for f in range(n):\n"
+        "    im=Image.new('RGB',(w,h),(128,122,116))\n"
+        "    dr=ImageDraw.Draw(im)\n"
+        "    dr.rectangle([0,h-60,w,h], fill=(112,104,96))\n"
+        "    dr.ellipse([int(w*0.28), int(h*0.25), int(w*0.60), int(h*0.95)], fill=(160,105,70), outline=(70,45,30), width=3)\n"
+        "    dr.rectangle([int(w*0.34), 0, int(w*0.58), int(h*0.12)], fill=(107,112,120))\n"
+        "    if a <= f <= b:\n"
+        "        k = min(f - a, b - f)\n"
+        "        u = min(1.0, k / 2.0)\n"
+        "        pw = max(10, int(w * (0.016 + 0.10 * u)))\n"
+        "        ph = max(50, int(h * (0.14 + 0.30 * u)))\n"
+        "        x0 = int(w * 0.70)\n"
+        "        dr.rectangle([x0, 0, x0 + pw, ph], fill=(148,176,196))\n"
+        "    im.save(os.path.join(d, 'f.%04d.png' % f))\n"
+    )
+    subprocess.run([PY, "-X", "utf8", "-c", code, dirpath.replace("\\", "/"),
+                    str(first_screen), str(last_screen), str(n), str(w), str(h)], check=True, timeout=60)
+
+
 def _keying_range_file(cache):
     try:
         return json.load(open(cache + "/analysis/keying_range.json", encoding="utf-8"))
@@ -739,12 +766,74 @@ def test_keying_hints_and_range():
     nuke.delete(g); nuke.delete(r)
 
 
+def test_pale_backdrop_range():
+    import rotoist_simple
+    log("== P7. Pale-blue backdrop: small edge slivers drive the automatic keying range (no hardcoded frames) ==")
+    seq = POL + "/p7_pale_seq"
+    _make_pale_seq_png(seq, 2, 11, n=14, w=640, h=360)
+    cache = POL + "/p7_pale_range"
+    fresh_dir(cache)
+    r = make_read(seq + "/f.####.png", 0, 13)
+    g = rotoist_simple.create(connect_selected=False)
+    g.setName("RotoistPaleRange", uncollide=True)
+    g.setInput(0, r)
+    rotoist_simple.range_from_input(g)
+    g["cache_dir"].setValue(cache)
+    g["quality"].setValue("Rough")
+    g["chroma_keyer"].setValue("CorridorKey + chroma hint")
+    rotoist_simple.knob_changed(g, g.knob("chroma_keyer"))
+    t0 = time.time()
+    st = rotoist_simple.run(g)
+    el = time.time() - t0
+    kr = _keying_range_file(cache)
+    files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/combined/combined.*.exr"))
+    plates = sorted(os.path.basename(p) for p in glob.glob(cache + "/plate/plate.*.exr"))
+    check("CK10 pale-blue backdrop sliver (frames 2..11 of 0..13) auto-detected: keying range 2..11, grey-blue hat-like object ignored (not 0..13)",
+          str(st).startswith("done:") and files == ["combined.%04d.exr" % f for f in range(2, 12)]
+          and int(kr.get("first", -1)) == 2 and int(kr.get("last", -1)) == 11
+          and int(kr.get("node_first", -1)) == 0 and int(kr.get("node_last", -1)) == 13
+          and int(kr.get("detector_version", 0)) == rotoist_simple.KEYING_DETECTOR_VERSION
+          and ("keying range 2\u201311 (10 of 14 frames)" in str(st)),
+          "%.1fs | %s | files=%s | plates=%s | kr=%s..%s" % (el, str(st)[:140], files[:2] + ["..."] + files[-1:] if files else [], plates[:2] + ["..."] + plates[-1:] if plates else [], kr.get("first"), kr.get("last")))
+    # auto Create Reads / preview use the detected keyed span 2..11
+    grp = nuke.root().node("Read_%s_Combined" % g.name())
+    rdm = grp.node("Read_matte") if grp is not None else None
+    pvr = rotoist_simple._inner(g, "Read_preview")
+    check("CK10b detected keyed span drives reader + preview range 2..11 (not the full 0..13 node range)",
+          rdm is not None and int(rdm["first"].value()) == 2 and int(rdm["last"].value()) == 11
+          and str(rdm["frame"].value()) == "2" and str(rdm["frame_mode"].value()) == "start at"
+          and pvr is not None and int(pvr["first"].value()) == 2 and int(pvr["last"].value()) == 11,
+          "reader=%s preview=%s/%s" % ((rdm["first"].value(), rdm["last"].value()) if rdm is not None else None,
+                                       pvr["first"].value() if pvr is not None else None, pvr["last"].value() if pvr is not None else None))
+    # stale cached keying range (no detector_version, wrong span) must be ignored and recomputed
+    kp = cache + "/analysis/keying_range.json"
+    try:
+        old = json.load(open(kp, encoding="utf-8"))
+    except Exception:
+        old = {}
+    old["first"] = 5; old["last"] = 6; old["frames"] = 2
+    old.pop("detector_version", None)
+    try:
+        with open(kp, "w", encoding="utf-8") as f:
+            json.dump(old, f, indent=1)
+        t0 = time.time()
+        st2 = rotoist_simple.run(g)
+        el2 = time.time() - t0
+    except Exception as exc:
+        st2 = "error: " + str(exc); el2 = 0.0
+    kr2 = _keying_range_file(cache)
+    check("CK10c stale keying_range.json without detector_version is invalidated and recomputed -> 2..11",
+          str(st2).startswith("done:") and int(kr2.get("first", -1)) == 2 and int(kr2.get("last", -1)) == 11
+          and int(kr2.get("detector_version", 0)) == rotoist_simple.KEYING_DETECTOR_VERSION,
+          "%.1fs | %s | kr=%s..%s ver=%s" % (el2, str(st2)[:120], kr2.get("first"), kr2.get("last"), kr2.get("detector_version")))
+    nuke.delete(g); nuke.delete(r)
+
 def main():
     log("Rotoist polish headless tests - Nuke %s" % nuke.NUKE_VERSION_STRING)
     if os.path.isdir(POL):
         shutil.rmtree(POL, ignore_errors=True)
     os.makedirs(POL, exist_ok=True)
-    for fn in (test_create_reads, test_resume_and_labels, test_auto_probe, test_refine_backend, test_manual_chroma_keyer, test_keying_hints_and_range):
+    for fn in (test_create_reads, test_resume_and_labels, test_auto_probe, test_refine_backend, test_manual_chroma_keyer, test_keying_hints_and_range, test_pale_backdrop_range):
         try:
             fn()
         except Exception:

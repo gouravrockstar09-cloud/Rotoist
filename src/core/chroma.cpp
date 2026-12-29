@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <numeric>
+#include <tuple>
 
 namespace rotoist {
 namespace {
@@ -113,29 +114,34 @@ std::vector<Comp> labelComponents(const std::vector<uint8_t>& mask, int w, int h
     return comps;
 }
 
+// Edge-clamped 3x3 erosion (matches PIL ImageFilter.MinFilter edge replication).
 void erode3(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, int w, int h) {
     dst.assign((size_t)w * h, 0);
-    for (int y = 1; y + 1 < h; ++y) {
-        for (int x = 1; x + 1 < w; ++x) {
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
             bool all = true;
             for (int dy = -1; dy <= 1 && all; ++dy) {
-                const uint8_t* row = &src[(size_t)(y + dy) * w + (x - 1)];
-                if (!(row[0] && row[1] && row[2])) all = false;
+                int yy = std::max(0, std::min(h - 1, y + dy));
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int xx = std::max(0, std::min(w - 1, x + dx));
+                    if (!src[(size_t)yy * w + xx]) { all = false; break; }
+                }
             }
             dst[(size_t)y * w + x] = all ? 1 : 0;
         }
     }
 }
 
+// Edge-clamped 5x5 dilation (matches PIL ImageFilter.MaxFilter edge replication).
 void dilate5(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, int w, int h) {
     dst.assign((size_t)w * h, 0);
     for (int y = 0; y < h; ++y) {
-        int y0 = std::max(0, y - 2), y1 = std::min(h - 1, y + 2);
         for (int x = 0; x < w; ++x) {
-            int x0 = std::max(0, x - 2), x1 = std::min(w - 1, x + 2);
             bool any = false;
-            for (int yy = y0; yy <= y1 && !any; ++yy) {
-                for (int xx = x0; xx <= x1; ++xx) {
+            for (int dy = -2; dy <= 2 && !any; ++dy) {
+                int yy = std::max(0, std::min(h - 1, y + dy));
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int xx = std::max(0, std::min(w - 1, x + dx));
                     if (src[(size_t)yy * w + xx]) { any = true; break; }
                 }
             }
@@ -159,12 +165,15 @@ struct FrameAnalysis {
     float satFloor = 0.075f;
     float satP85 = 0.0f;
     ChromaInfo info;
+    bool hintPale = false;
 };
 
 struct Candidate {
     bool ok = false;
     std::string kind;
+    std::string profile;       // "general" | "pale"
     bool detected = false;
+    bool largestTouch = false;
     float fracCov = 0.0f, fracFrame = 0.0f, borderFrac = 0.0f, largestFrac = 0.0f, conf = 0.0f, uniform = 0.0f;
     int sides = 0;
     float med[3] = {0, 0, 0};
@@ -249,8 +258,10 @@ FrameAnalysis analyzeFrame(const float* rgb, int w, int h) {
     for (int y = 0; y < hh; ++y) for (int x = 0; x < ww; ++x)
         if (fa.valid[(size_t)y * ww + x] && inBorder(x, y)) ++borderValid;
 
-    auto candidate = [&](const std::string& kind) -> Candidate {
-        Candidate c; c.kind = kind;
+    // pale == false: general saturated screen profile (existing rules)
+    // pale == true : bright pale-backdrop profile (strict colour thresholds, small edge-touching region allowed)
+    auto buildCandidate = [&](const std::string& kind, bool pale) -> Candidate {
+        Candidate c; c.kind = kind; c.profile = pale ? "pale" : "general";
         std::vector<uint8_t> mk(n, 0);
         int mcnt = 0;
         for (size_t i = 0; i < n; ++i) {
@@ -259,9 +270,17 @@ FrameAnalysis analyzeFrame(const float* rgb, int w, int h) {
             bool hm; float ex;
             if (kind == "green") { hm = (hue >= 62.0f && hue <= 178.0f); ex = fa.g[i] - std::max(fa.r[i], fa.b[i]); }
             else { hm = (hue >= 172.0f && hue <= 268.0f); ex = fa.b[i] - std::max(fa.r[i], fa.g[i]); }
-            if (hm && fa.sat[i] >= satFloor && ex >= 0.012f) { mk[i] = 1; ++mcnt; }
+            if (pale) {
+                if (hm && fa.sat[i] >= 0.14f && ex >= 0.04f && fa.val[i] >= 0.35f) { mk[i] = 1; ++mcnt; }
+            } else {
+                if (hm && fa.sat[i] >= satFloor && ex >= 0.012f) { mk[i] = 1; ++mcnt; }
+            }
         }
-        if ((double)mcnt < 0.05 * (double)vcount) return c;
+        if (pale) {
+            if (mcnt == 0) return c;
+        } else {
+            if ((double)mcnt < 0.05 * (double)vcount) return c;
+        }
         std::vector<uint8_t> mc;
         morphMask(mk, mc, ww, hh);
         int mcCount = 0;
@@ -270,8 +289,12 @@ FrameAnalysis analyzeFrame(const float* rgb, int w, int h) {
         std::vector<Comp> comps = labelComponents(mc, ww, hh, nullptr);
         if (comps.empty()) return c;
         int largest = 0;
-        for (const Comp& cp : comps) largest = std::max(largest, cp.area);
+        bool largestTouch = false;
+        for (const Comp& cp : comps) {
+            if (cp.area > largest) { largest = cp.area; largestTouch = cp.touch; }
+        }
         c.ok = true;
+        c.largestTouch = largestTouch;
         c.fracCov = (float)mcCount / (float)vcount;
         c.fracFrame = (float)mcCount / (float)n;
         c.largestFrac = (float)largest / (float)vcount;
@@ -313,27 +336,38 @@ FrameAnalysis analyzeFrame(const float* rgb, int w, int h) {
         float medMin = std::min(c.med[0], std::min(c.med[1], c.med[2]));
         float medSat = (medMax - medMin) / (medMax + 1e-4f);
         float medVal = medMax;
-        bool pale = (medSat >= 0.07f && medSat <= 0.45f && medVal >= 0.30f);
-        bool detect = (c.fracCov >= 0.17f && c.largestFrac >= 0.12f && (c.borderFrac >= 0.18f || c.sides >= 2)) ||
-                      (c.fracCov >= 0.30f && c.largestFrac >= 0.24f && c.borderFrac >= 0.08f) ||
-                      (pale && c.fracCov >= 0.06f && c.largestFrac >= 0.05f && c.borderFrac >= 0.06f && c.sides >= 1);
+        bool detect = false;
+        if (!pale) {
+            detect = (c.fracCov >= 0.17f && c.largestFrac >= 0.12f && (c.borderFrac >= 0.18f || c.sides >= 2)) ||
+                     (c.fracCov >= 0.30f && c.largestFrac >= 0.24f && c.borderFrac >= 0.08f);
+        } else {
+            bool paleOk = (medSat >= 0.12f && medSat <= 0.50f && medVal >= 0.45f);
+            bool ratioOk = c.largestFrac >= 0.35f * std::max(c.fracCov, 1e-9f);
+            detect = paleOk && largestTouch && ratioOk && c.fracCov >= 0.0008f && c.largestFrac >= 0.0007f;
+        }
         c.detected = detect;
         c.conf = clamp01(0.42f * std::min(1.0f, c.fracCov / 0.45f) + 0.26f * std::min(1.0f, c.largestFrac / 0.35f) +
                          0.22f * std::min(1.0f, c.borderFrac / 0.60f) + 0.10f * uniform);
         return c;
     };
 
-    Candidate g = candidate("green");
-    Candidate b = candidate("blue");
-    std::vector<Candidate> ok;
-    if (g.ok) ok.push_back(g);
-    if (b.ok) ok.push_back(b);
-    if (ok.empty()) return fa;
-    Candidate best = ok[0];
-    for (size_t i = 1; i < ok.size(); ++i) {
-        const Candidate& c = ok[i];
-        if ((int)c.detected > (int)best.detected || ((int)c.detected == (int)best.detected && c.conf > best.conf)) best = c;
+    std::vector<Candidate> cands;
+    const char* kinds[2] = {"green", "blue"};
+    for (int ki = 0; ki < 2; ++ki) {
+        for (int pi = 0; pi < 2; ++pi) {
+            Candidate c = buildCandidate(kinds[ki], pi == 1);
+            if (c.ok) cands.push_back(c);
+        }
     }
+    if (cands.empty()) return fa;
+    auto rank = [](const Candidate& c) {
+        return std::make_tuple(c.detected ? 1 : 0, (c.detected && c.profile == "pale") ? 1 : 0, c.conf);
+    };
+    Candidate best = cands[0];
+    for (size_t i = 1; i < cands.size(); ++i) {
+        if (rank(cands[i]) > rank(best)) best = cands[i];
+    }
+    fa.hintPale = best.detected && best.profile == "pale";
     out.candidateCoverage = best.fracCov;
     out.fractionFrame = best.fracFrame;
     out.borderFraction = best.borderFrac;
@@ -369,6 +403,7 @@ ChromaInfo buildChromaHint(const float* rgb, int w, int h, std::vector<float>& h
     const int ww = fa.pw, hh = fa.ph;
     const size_t n = (size_t)ww * hh;
     const std::string& kind = info.key;
+    const bool pale = fa.hintPale;
     std::vector<uint8_t> mk(n, 0);
     for (size_t i = 0; i < n; ++i) {
         if (!fa.valid[i]) continue;
@@ -376,7 +411,11 @@ ChromaInfo buildChromaHint(const float* rgb, int w, int h, std::vector<float>& h
         bool hm; float ex;
         if (kind == "green") { hm = (hue >= 62.0f && hue <= 178.0f); ex = fa.g[i] - std::max(fa.r[i], fa.b[i]); }
         else { hm = (hue >= 172.0f && hue <= 268.0f); ex = fa.b[i] - std::max(fa.r[i], fa.g[i]); }
-        if (hm && fa.sat[i] >= fa.satFloor && ex >= 0.012f) mk[i] = 1;
+        if (pale) {
+            if (hm && fa.sat[i] >= 0.14f && ex >= 0.04f && fa.val[i] >= 0.35f) mk[i] = 1;
+        } else {
+            if (hm && fa.sat[i] >= fa.satFloor && ex >= 0.012f) mk[i] = 1;
+        }
     }
     std::vector<uint8_t> mc;
     morphMask(mk, mc, ww, hh);
@@ -386,7 +425,12 @@ ChromaInfo buildChromaHint(const float* rgb, int w, int h, std::vector<float>& h
     std::vector<uint8_t> keepComp(comps.size(), 0);
     for (size_t k = 0; k < comps.size(); ++k) {
         const Comp& cp = comps[k];
-        if (cp.touch || (double)cp.area >= 0.08 * (double)fa.vcount) keepComp[k] = 1;
+        if (pale) {
+            if ((cp.touch && (double)cp.area >= 0.0005 * (double)fa.vcount) ||
+                (double)cp.area >= 0.05 * (double)fa.vcount) keepComp[k] = 1;
+        } else {
+            if (cp.touch || (double)cp.area >= 0.08 * (double)fa.vcount) keepComp[k] = 1;
+        }
     }
     std::vector<float> sm(n, 0.0f);
     for (size_t i = 0; i < n; ++i) {

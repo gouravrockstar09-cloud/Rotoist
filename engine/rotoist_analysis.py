@@ -421,13 +421,13 @@ def _empty_chroma_info(**kw):
 def _detect_green_screen(rgb_u8):
     """Detect a green/blue/cyan chroma-key background region (whole-frame, region based).
 
-    Unlike a border-ring pixel test this tolerates partial border coverage (set walls, floor, props), letterboxing,
-    uneven lighting/vignette and low-saturation/log-like plates. A partial pale backdrop (screen only visible through
-    an opening or occluded by the actor, e.g. a washed sky-blue screen in flat/log footage) is accepted down to ~7%
-    coherent coverage touching one frame border when its colour is pale/bright (not a dark saturated blue object).
-    The result only drives the Selector question ('Key the screen' vs 'Separate mattes'), so sensitivity is
-    preferred over rejecting plausible screens; the artist always decides. Keeps the legacy
-    green_screen/key/fraction/median_rgb fields.
+    Two colour profiles are evaluated per frame:
+      * general: large/saturated green or blue screen regions (existing rules);
+      * pale backdrop: a bright, moderately saturated pale blue/green screen (e.g. a painted backdrop
+        visible through an opening or behind an actor in flat/log plates). It uses strict colour
+        thresholds (sat >= 0.14, excess >= 0.04, val >= 0.35) so grey-blue clothing/hats are ignored,
+        and accepts a small coherent component touching the frame border down to ~0.1% coverage.
+    The result drives the Selector question and the automatic keying-range scan; the artist always decides.
     """
     try:
         h, w = rgb_u8.shape[:2]
@@ -482,28 +482,21 @@ def _detect_green_screen(rgb_u8):
         border_valid = int((border & valid).sum())
         med_all = np.median(a[valid], axis=0)
 
-        def candidate(kind):
-            if kind == "green":
-                hm = (hue >= 62.0) & (hue <= 178.0)
-                ex = g_ex >= 0.012
-            else:
-                hm = (hue >= 172.0) & (hue <= 268.0)
-                ex = b_ex >= 0.012
-            m = valid & hm & (sat >= sat_floor) & ex
-            if int(m.sum()) < 0.05 * vcount:
-                return None
+        def _mask_stats(mask, kind):
             try:
-                mi = Image.fromarray((m.astype(np.uint8) * 255))
+                mi = Image.fromarray((mask.astype(np.uint8) * 255))
                 mi = mi.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(3))
                 mc = np.asarray(mi) > 127
             except Exception:
-                mc = m
+                mc = mask
             if int(mc.sum()) == 0:
                 return None
             comps = _run_components(mc)
             if not comps:
                 return None
-            largest = max(c["area"] for c in comps)
+            big = max(comps, key=lambda c: c["area"])
+            largest = big["area"]
+            largest_touch = bool(big.get("touch"))
             frac_cov = float(mc.sum()) / float(vcount)
             frac_frame = float(mc.sum()) / float(hh * ww)
             largest_frac = float(largest) / float(vcount)
@@ -524,33 +517,61 @@ def _detect_green_screen(rgb_u8):
             med_max = float(med.max()); med_min = float(med.min())
             med_sat = (med_max - med_min) / (med_max + 1e-4)
             med_val = med_max
-            # pale/washed screen colour (e.g. a sky-blue painted backdrop in flat/log footage): bright, moderately
-            # saturated. Excludes dark saturated blue objects (vehicles, clothing) from the partial-coverage rule.
-            pale_screen = (0.07 <= med_sat <= 0.45) and (med_val >= 0.30)
-            # detection: large coherent screen-colour region with some border contact
-            detect = (frac_cov >= 0.17 and largest_frac >= 0.12 and (border_frac >= 0.18 or sides_hit >= 2))
-            if not detect and frac_cov >= 0.30 and largest_frac >= 0.24 and border_frac >= 0.08:
-                detect = True
-            # partial backdrop (screen visible only through a doorway / occluded by the actor): a smaller coherent
-            # pale screen-colour region touching the frame border once is enough (artist decides via the question)
-            if not detect and pale_screen and frac_cov >= 0.06 and largest_frac >= 0.05 and border_frac >= 0.06 and sides_hit >= 1:
-                detect = True
             conf = float(np.clip(
                 0.42 * min(1.0, frac_cov / 0.45) +
                 0.26 * min(1.0, largest_frac / 0.35) +
                 0.22 * min(1.0, border_frac / 0.60) +
                 0.10 * uniform, 0.0, 1.0))
-            return {"key": kind, "detected": bool(detect), "fraction": round(frac_cov, 3),
+            return {"key": kind, "detected": False, "fraction": round(frac_cov, 3),
                     "fraction_frame": round(frac_frame, 3), "border_fraction": round(border_frac, 3),
                     "largest_component": round(largest_frac, 3), "sides": int(sides_hit),
                     "confidence": round(conf, 3), "median_rgb": [round(float(x), 3) for x in med],
-                    "_rank": (1 if detect else 0, conf)}
+                    "_frac": frac_cov, "_largest": largest_frac, "_border": border_frac,
+                    "_conf": conf, "_med_sat": med_sat, "_med_val": med_val, "_touch": largest_touch}
 
-        cands = [c for c in (candidate("green"), candidate("blue")) if c is not None]
+        def candidate(kind):
+            if kind == "green":
+                hm = (hue >= 62.0) & (hue <= 178.0)
+                ex_arr = g_ex
+            else:
+                hm = (hue >= 172.0) & (hue <= 268.0)
+                ex_arr = b_ex
+            out = []
+            # profile 1: general screen detection (large coherent region; existing rules)
+            m_gen = valid & hm & (sat >= sat_floor) & (ex_arr >= 0.012)
+            if int(m_gen.sum()) >= 0.05 * vcount:
+                st = _mask_stats(m_gen, kind)
+                if st is not None:
+                    detect = ((st["_frac"] >= 0.17 and st["_largest"] >= 0.12 and (st["_border"] >= 0.18 or st["sides"] >= 2)) or
+                              (st["_frac"] >= 0.30 and st["_largest"] >= 0.24 and st["_border"] >= 0.08))
+                    st["detected"] = bool(detect)
+                    st["_profile"] = "general"
+                    out.append(st)
+            # profile 2: pale backdrop (strict colour signature; small edge-touching region allowed)
+            m_pale = valid & hm & (sat >= 0.14) & (ex_arr >= 0.04) & (val >= 0.35)
+            if int(m_pale.sum()) > 0:
+                sp = _mask_stats(m_pale, kind)
+                if sp is not None:
+                    pale_ok = (0.12 <= sp["_med_sat"] <= 0.50) and (sp["_med_val"] >= 0.45)
+                    ratio_ok = sp["_largest"] >= 0.35 * max(sp["_frac"], 1e-9)
+                    detect_p = bool(pale_ok and sp["_touch"] and ratio_ok and
+                                    sp["_frac"] >= 0.0008 and sp["_largest"] >= 0.0007)
+                    sp["detected"] = detect_p
+                    sp["_profile"] = "pale"
+                    out.append(sp)
+            return out
+
+        cands = candidate("green") + candidate("blue")
         if not cands:
             return _empty_chroma_info(median_rgb=[round(float(x), 3) for x in med_all])
-        best = max(cands, key=lambda c: c["_rank"])
-        base = {k: v for k, v in best.items() if k != "_rank"}
+        # prefer a detected pale-backdrop profile (its strict mask excludes grey-blue clothing/hats),
+        # then any detected general profile, then the highest-confidence candidate for diagnostics
+        def _rank(c):
+            return (1 if c["detected"] else 0,
+                    1 if (c["detected"] and c.get("_profile") == "pale") else 0,
+                    c["_conf"])
+        best = max(cands, key=_rank)
+        base = {k: v for k, v in best.items() if not k.startswith("_")}
         if best["detected"]:
             return _empty_chroma_info(green_screen=True, **base)
         base["key"] = None

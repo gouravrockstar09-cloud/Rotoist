@@ -259,6 +259,10 @@ def _probe_screen_samples(node, cache, first, last):
     return int(wf), int(wl), info
 
 
+# bump when chroma detection rules change so cached keying ranges are recomputed instead of reused
+KEYING_DETECTOR_VERSION = 2
+
+
 def _keying_range_path(cache):
     return cache + "/analysis/keying_range.json"
 
@@ -397,10 +401,12 @@ def _scan_keying_range(node, job):
     keying = {"plate_identity": job.get("plate_identity", ""), "node_first": nf, "node_last": nl,
               "plate_first": pf, "plate_last": pl, "first": kf, "last": kl,
               "frames": kl - kf + 1, "skipped": (nl - nf + 1) - (kl - kf + 1),
-              "detected_frames": frames, "key": key, "scan": data}
+              "detected_frames": frames, "key": key, "scan": data,
+              "detector_version": KEYING_DETECTOR_VERSION}
     job["keying"] = keying
     plan["keying_range"] = {"first": kf, "last": kl, "frames": kl - kf + 1,
-                            "node_first": nf, "node_last": nl, "skipped": keying["skipped"], "key": key}
+                            "node_first": nf, "node_last": nl, "skipped": keying["skipped"], "key": key,
+                            "detector_version": KEYING_DETECTOR_VERSION}
     _set_json_knob(node, "plan_json", plan)
     _write_selection_files(cache, selection, plan)
     _save_keying_range(cache, keying)
@@ -1064,7 +1070,7 @@ def _set_preview_read_pattern(node, pat, first, last, reload=True):
 def _baked_span(node, cache, selection=None):
     """Frame span of the baked mattes: the detected keying span for green-screen keying, else the node range.
 
-    Automatic keying range writes outputs only for the frames that contain the screen (e.g. 12-39 inside a
+    Automatic keying range writes outputs only for the frames that contain the screen (e.g. 6-43 inside a
     1-84 node range). Readers and the node preview must use that baked span instead of checking/holding the
     full node range (which made frames outside the span black and made Create Reads report 'missing')."""
     try:
@@ -3141,7 +3147,9 @@ def run(node):
     if is_keying:
         if plate_same and not start_fresh:
             kr = _load_keying_range(cache)
-            if kr and kr.get("plate_identity") == pid and int(kr.get("node_first", -1)) == first and int(kr.get("node_last", -1)) == last:
+            if (kr and kr.get("plate_identity") == pid
+                    and int(kr.get("detector_version", 1) or 1) == KEYING_DETECTOR_VERSION
+                    and int(kr.get("node_first", -1)) == first and int(kr.get("node_last", -1)) == last):
                 pf, pl = int(kr.get("plate_first", first)), int(kr.get("plate_last", last))
                 if pl >= pf and _plate_complete(cache, pf, pl):
                     keying_prev = kr

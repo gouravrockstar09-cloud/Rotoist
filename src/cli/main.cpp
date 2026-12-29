@@ -74,8 +74,9 @@ static void usage() {
         "  format-test [--dir D]          write/read matte in every supported format\n"
         "  combine-mattes --output <pattern> [--first N --last N] [--bits 16|32] [--channel A|Y] <dir|pattern> ...\n"
         "                                 pixel-wise max union of matte sequences (first channel, EXR)\n"
-        "  scan-chroma --sequence <dir|pattern> [--first N --last N --step N]\n"
-        "                                 per-frame blue/green chroma screen scan + suggested keying range (JSON)\n"
+        "  scan-chroma --sequence <dir|pattern> [--first N --last N --step N] [--hint-out <pattern>]\n"
+        "                                 per-frame blue/green chroma screen scan + suggested keying range (JSON);\n"
+        "                                 --hint-out writes the auto-chroma foreground hint frames (EXR/PNG)\n"
         "  tokenize \"text\" ...            print CLIP-BPE token ids (context 32) - debug/parity\n"
         "  run --input <dir|pattern> --output <dir|pattern> [--first N --last N --step N]\n"
         "      prompts : --text \"person, red car\" [--text-threshold 0.5] [--text-index 0]\n"
@@ -252,6 +253,7 @@ static int cmdScanChroma(const std::map<std::string, std::vector<std::string>>& 
     const int first = hasFirst ? opti(o, "first", INT32_MIN) : INT32_MIN;
     const int last = hasLast ? opti(o, "last", INT32_MAX) : INT32_MAX;
     const int step = std::max(1, opti(o, "step", 1));
+    const std::string hintOut = opt1(o, "hint-out", "");
     Sequence seq = resolveSequence(seqArg, first, last, step);
     if (seq.frames.empty()) throw std::runtime_error("scan-chroma: no frames found for " + seqArg);
     struct Row { int f; ChromaInfo ci; };
@@ -260,7 +262,18 @@ static int cmdScanChroma(const std::map<std::string, std::vector<std::string>>& 
     std::map<std::string, int> keyCount;
     for (int f : seq.frames) {
         ImageF img = readImage(framePath(seq, f), ReadOptions{});
-        ChromaInfo ci = detectChromaScreen(img.rgb.data(), img.w, img.h);
+        ChromaInfo ci;
+        if (!hintOut.empty()) {
+            std::vector<float> hint;
+            ci = buildChromaHint(img.rgb.data(), img.w, img.h, hint);
+            const std::string hp = formatOutPath(hintOut, f);
+            const auto parent = std::filesystem::path(hp).parent_path();
+            if (!parent.empty()) std::filesystem::create_directories(parent);
+            WriteOptions wo; wo.bits = 16; wo.gray_channel = "Y";
+            writeGray(hp, img.w, img.h, hint, wo);
+        } else {
+            ci = detectChromaScreen(img.rgb.data(), img.w, img.h);
+        }
         if (ci.detected) { ++nDet; keyCount[ci.key]++; }
         rows.push_back(Row{f, ci});
     }

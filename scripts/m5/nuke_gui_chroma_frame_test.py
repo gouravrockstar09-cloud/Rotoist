@@ -67,7 +67,9 @@ def make_frames():
 
 
 def make_non_chroma_frames():
-    # mimics a real film plate: warm grey wall + subject + a small pale-blue patch (no chroma screen)
+    # mimics a real film plate: warm grey wall + subject + a small pale-blue poster inside the frame.
+    # The pale-blue patch must NOT touch the frame border: a border-touching pale-blue region is detected as a
+    # pale chroma backdrop (down to ~0.1% coverage), which is the intended automatic keying-range behaviour.
     d = TMP + "/plate_nc"
     os.makedirs(d, exist_ok=True)
     W, H = 640, 360
@@ -76,7 +78,7 @@ def make_non_chroma_frames():
         im.fill(QtGui.QColor(128, 122, 116))
         p = QtGui.QPainter(im)
         p.fillRect(0, 0, 90, H, QtGui.QColor(112, 104, 96))
-        p.fillRect(300, 0, 100, 80, QtGui.QColor(150, 180, 205))
+        p.fillRect(430, 120, 90, 70, QtGui.QColor(150, 180, 205))
         p.setBrush(QtGui.QColor(120, 86, 60)); p.setPen(QtGui.QPen(QtGui.QColor(60, 45, 35), 3))
         p.drawEllipse(QtCore.QRect(200, 110, 230, 240))
         p.setBrush(QtGui.QColor(128, 128, 132)); p.setPen(QtCore.Qt.NoPen)
@@ -319,7 +321,7 @@ def after_reopen(g):
 
 
 # ============================================================================================
-# phase 3: non-chroma plate (grey wall + small pale-blue patch) -> no prompt, manual keying link
+# phase 3: non-chroma plate (grey wall + interior pale-blue patch, not touching border) -> no prompt, manual keying link
 # ============================================================================================
 def begin_override():
     try:
@@ -435,7 +437,7 @@ def after_override_save(g2):
             nclog = open(CACHE + "_nc/logs/rotoist_simple.log", encoding="utf-8", errors="replace").read()
         except Exception:
             pass
-        check("CF8 non-chroma plate (grey wall + small blue patch): no prompt/banner, auto-detect runs, manual key link visible; Viewer frame 2",
+        check("CF8 non-chroma plate (grey wall + small interior blue patch): no prompt/banner, auto-detect runs, manual key link visible; Viewer frame 2",
               rec.get("prompt_seen") == 0 and not rec.get("err") and rec.get("state") == 2
               and refs.get("ov_frame_before") == 2 and init.get("ref_frame") == 2 and init.get("spin") == 2
               and not init.get("use_gs") and not init.get("detected") and init.get("key") is None
