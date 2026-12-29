@@ -182,7 +182,9 @@ def run_poll():
                 timers["run"].stop()
             except Exception:
                 pass
-            finish_run()
+            # Reader/preview refresh is intentionally deferred out of the completion timer callback (QTimer
+            # singleShot(0)); give that zero-timer a moment to run before inspecting root readers.
+            QtCore.QTimer.singleShot(500, finish_run)
             return
         if time.time() - refs.get("run_t0", time.time()) > 180:
             refs["run_final"] = st + " (GUI run timeout)"
@@ -190,7 +192,7 @@ def run_poll():
                 timers["run"].stop()
             except Exception:
                 pass
-            finish_run()
+            QtCore.QTimer.singleShot(500, finish_run)
             return
     except Exception:
         refs["run_err"] = traceback.format_exc()

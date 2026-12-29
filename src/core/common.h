@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -17,6 +18,16 @@
 #include <vector>
 
 namespace rotoist {
+
+// Cooperative cancellation for long GPU tile loops. Callers pass a callback that polls an atomic flag;
+// long-running loops call throwIfCancelled() between tiles/inferences so cancel responds in seconds.
+using CancelFn = std::function<bool()>;
+struct JobCancelled : std::runtime_error {
+    JobCancelled() : std::runtime_error("cancelled") {}
+};
+inline void throwIfCancelled(const CancelFn& cancelled) {
+    if (cancelled && cancelled()) throw JobCancelled();
+}
 
 struct ImageF {
     int w = 0, h = 0;

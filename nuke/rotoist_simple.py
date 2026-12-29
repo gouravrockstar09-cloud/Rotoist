@@ -2181,6 +2181,11 @@ def _progress_snapshot(job):
         phase_text = "Cancelled" if state == "cancelled" else "Bake failed"
         detail = txt
         pipeline = ""
+    elif job.get("cancelled"):
+        phase_kind = phase
+        phase_text = "Cancelling"
+        detail = "waiting for engine to stop safely\u2026"
+        pipeline = ""
     elif phase == "plate":
         pct = w_plate * plate_pct
         phase_kind = "plate"
@@ -3012,15 +3017,50 @@ def _schedule_post_finish_refresh(node):
 
 
 # ---------------------------------------------------------------- cancel / poll / run
+def _request_engine_cancel(node, job):
+    """Ask the native engine to stop once (cooperative cancel). Keep the job alive until it acknowledges."""
+    if job.get("cancel_requested"):
+        return
+    job["cancel_requested"] = True
+    try:
+        eng = _inner(node, "Engine")
+        if eng is not None and eng.knob("Cancel_bake") is not None:
+            eng.knob("Cancel_bake").execute()
+    except Exception:
+        pass
+    _status(node, "cancelling\u2026 (waiting for engine to stop)", log=True)
+    try:
+        _push_progress(node, job, force=True)
+    except Exception:
+        pass
+
+
+def _poll_engine_cancel(node, job):
+    """Wait for the engine's bake thread to reach a terminal status before marking the Rotoist job cancelled."""
+    if not job.get("cancel_requested"):
+        _request_engine_cancel(node, job)
+    eng = _inner(node, "Engine")
+    st = ""
+    if eng is not None:
+        try:
+            st = str(eng.knob("Status").value() or "")
+        except Exception:
+            st = ""
+    low = st.strip().lower()
+    if eng is None or low.startswith(("cancelled", "error:", "done:")):
+        _finish_job(node, job, False, "cancelled", state="cancelled")
+        return
+    try:
+        _push_progress(node, job)
+    except Exception:
+        pass
+
+
 def _handle_cancel(node, job):
     phase = job.get("phase")
     if phase in ("engine", "autotune"):
-        try:
-            eng = _inner(node, "Engine")
-            if eng is not None and eng.knob("Cancel_bake") is not None:
-                eng.knob("Cancel_bake").execute()
-        except Exception:
-            pass
+        _request_engine_cancel(node, job)
+        return
     proc = job.get("combine_proc")
     if proc is not None:
         try:
@@ -3056,6 +3096,9 @@ def _poll(node_name):
         if phase == "plate":
             _push_progress(node, job)
             return          # the chunked plate loop aborts at the next chunk and run() finishes the job
+        if phase in ("engine", "autotune"):
+            _poll_engine_cancel(node, job)
+            return
         _handle_cancel(node, job)
         return
     if phase == "plate":
@@ -3456,12 +3499,15 @@ def cancel(node):
         _push_progress(node, job, force=True)
     except Exception:
         pass
-    # in headless blocking loop / GUI timer, _poll performs the actual cancel; for a plate-only blocking call it
-    # aborts at the next chunk boundary.
-    if job.get("phase") == "plate":
+    phase = job.get("phase")
+    # plate: the chunked loop aborts at the next chunk boundary. engine/autotune: request Cancel_bake and wait for
+    # the native bake thread to acknowledge (polled by _poll / blocking loop); do not mark cancelled early.
+    if phase == "plate":
         return
-    if not nuke.GUI:
-        _handle_cancel(node, job)
+    if phase in ("engine", "autotune"):
+        _request_engine_cancel(node, job)
+        return
+    _handle_cancel(node, job)
 
 
 

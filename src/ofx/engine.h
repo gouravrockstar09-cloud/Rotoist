@@ -134,10 +134,12 @@ MaskF promptMask(ModelSet& ms, const JobSpec& spec, const ImageF& img, const std
                  bool useCuda, int threads, const std::function<void(const std::string&)>& log = nullptr);
 // per-frame refiner only (ViTMatte trimap/hair/guide, or the SAM mask when refiner=none); no post
 std::vector<float> refineAlpha(ModelSet& ms, const JobSpec& spec, const ImageF& img, const MaskF& m,
-                               const std::string& modelsDir, bool useCuda, int threads);
+                               const std::string& modelsDir, bool useCuda, int threads,
+                               const CancelFn& cancelled = {}, int maxGrid = 0, int* tilesOut = nullptr);
 // refiner + post (guide = source image for the guided filter / edge-aware ops)
 std::vector<float> refineAndPost(ModelSet& ms, const JobSpec& spec, const ImageF& img, const MaskF& m,
-                                 const std::string& modelsDir, bool useCuda, int threads);
+                                 const std::string& modelsDir, bool useCuda, int threads,
+                                 const CancelFn& cancelled = {}, int maxGrid = 0, int* tilesOut = nullptr);
 // full post chain: guided filter -> feather -> grow/shrink -> component cleanup -> levels -> binarize
 void applyPost(const JobSpec& spec, std::vector<float>& alpha, int w, int h, const ImageF* guide = nullptr);
 

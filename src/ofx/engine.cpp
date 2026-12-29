@@ -241,19 +241,24 @@ void applyPost(const JobSpec& spec, std::vector<float>& a, int w, int h, const I
 }
 
 std::vector<float> refineAlpha(ModelSet& ms, const JobSpec& spec, const ImageF& img, const MaskF& m,
-                               const std::string& modelsDir, bool useCuda, int threads) {
+                               const std::string& modelsDir, bool useCuda, int threads,
+                               const CancelFn& cancelled, int maxGrid, int* tilesOut) {
     if (spec.refiner == "vitmatte" || spec.refiner == "vitmatte_ck") {
         if (m.w != img.w || m.h != img.h || m.a.size() != (size_t)img.w * img.h)
             throw std::runtime_error("internal: mask size does not match image");
+        throwIfCancelled(cancelled);
         VitMatte& vm = ms.vitmatte(spec.vitmatteModel == "base", modelsDir, useCuda, threads);
         std::vector<float> tri;
         if (spec.guide) {
             std::vector<float> gm = ms.guide(modelsDir, useCuda, threads).predict(img);
+            throwIfCancelled(cancelled);
             tri = makeTrimap(m, spec.trimapErode, spec.trimapDilate, &gm);
         } else {
             tri = makeTrimap(m, spec.trimapErode, spec.trimapDilate);
         }
-        return spec.hairPass ? vm.refineHair(img, tri, spec.vitmattePad, 32) : vm.refine(img, tri, spec.vitmattePad, 32);
+        throwIfCancelled(cancelled);
+        return spec.hairPass ? vm.refineHair(img, tri, spec.vitmattePad, 32, 2.0f, cancelled, maxGrid, tilesOut)
+                             : vm.refine(img, tri, spec.vitmattePad, 32, 1.0f, cancelled, maxGrid, tilesOut);
     }
     if (spec.refiner == "none") {
         if (m.w != img.w || m.h != img.h || m.a.size() != (size_t)img.w * img.h)
@@ -264,8 +269,10 @@ std::vector<float> refineAlpha(ModelSet& ms, const JobSpec& spec, const ImageF& 
 }
 
 std::vector<float> refineAndPost(ModelSet& ms, const JobSpec& spec, const ImageF& img, const MaskF& m,
-                                 const std::string& modelsDir, bool useCuda, int threads) {
-    std::vector<float> alpha = refineAlpha(ms, spec, img, m, modelsDir, useCuda, threads);
+                                 const std::string& modelsDir, bool useCuda, int threads,
+                                 const CancelFn& cancelled, int maxGrid, int* tilesOut) {
+    std::vector<float> alpha = refineAlpha(ms, spec, img, m, modelsDir, useCuda, threads, cancelled, maxGrid, tilesOut);
+    throwIfCancelled(cancelled);
     applyPost(spec, alpha, img.w, img.h, &img);
     return alpha;
 }
@@ -576,16 +583,37 @@ static void writeManifest(const ResolvedJob& rj, const JobResult& res, const std
     f << "}\n";
 }
 
-static void writeAtomicGray(const std::string& path, int w, int h, const std::vector<float>& data) {
+static void writeAtomicFile(const std::string& path, const std::function<void(const std::string&)>& writer) {
     fs::path p(path);
     fs::create_directories(p.parent_path());
     std::string tmp = (p.parent_path() / (p.stem().string() + ".tmp.exr")).generic_string();
-    WriteOptions wo; wo.bits = 32;
-    writeGray(tmp, w, h, data, wo);
     std::error_code ec;
+    fs::remove(tmp, ec);
+    try {
+        writer(tmp);
+    } catch (...) {
+        std::error_code ec2;
+        fs::remove(tmp, ec2);
+        throw;
+    }
     fs::remove(path, ec);
     fs::rename(tmp, path, ec);
-    if (ec) throw std::runtime_error("cannot finalize cache file " + path + ": " + ec.message());
+    if (ec) {
+        std::error_code ec2;
+        fs::remove(tmp, ec2);
+        throw std::runtime_error("cannot finalize cache file " + path + ": " + ec.message());
+    }
+}
+
+static void writeAtomicGrayOpts(const std::string& path, int w, int h, const std::vector<float>& data, const WriteOptions& wo) {
+    writeAtomicFile(path, [&](const std::string& tmp) { writeGray(tmp, w, h, data, wo); });
+}
+static void writeAtomicGray(const std::string& path, int w, int h, const std::vector<float>& data) {
+    WriteOptions wo; wo.bits = 32;
+    writeAtomicGrayOpts(path, w, h, data, wo);
+}
+static void writeAtomicRgbImage(const std::string& path, int w, int h, const std::vector<float>& rgb, const WriteOptions& wo) {
+    writeAtomicFile(path, [&](const std::string& tmp) { writeRgbImage(tmp, w, h, rgb, wo); });
 }
 
 // ---------------------------------------------------------------- CorridorKey staging helpers
@@ -608,11 +636,45 @@ static ImageF expandToFullFrame(const ImageF& in) {
     return out;
 }
 
+static constexpr int kCkPlateStageVersion = 2;
+static constexpr int kCkHintStageVersion = 2;
+static constexpr int kHintTileMaxGrid = 4;   // caps full-res hint tiling; context hair pass is a single coarse window
+
 static void writeStagingMarker(const std::string& dir, int n) {
     std::ofstream f((fs::path(dir) / ".done").generic_string());
     f << n << "\n";
 }
-static bool stagingComplete(const std::string& dir, const std::string& prefix, int n) {
+static bool readStageVersion(const std::string& dir, int& version) {
+    std::ifstream f((fs::path(dir) / ".stage_version").generic_string());
+    version = -1;
+    return bool(f >> version);
+}
+static void prepareStageDir(const std::string& dir, int version, const std::string& label,
+                            const std::function<void(const std::string&)>& log) {
+    int have = -1;
+    if (readStageVersion(dir, have) && have == version) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        return;
+    }
+    std::error_code ec;
+    bool hadFiles = false;
+    if (fs::exists(dir, ec)) {
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path().filename().string() != ".stage_version") { hadFiles = true; break; }
+        }
+    }
+    if (hadFiles) {
+        log(label + ": staging cache format changed - resetting partial cache");
+        fs::remove_all(dir, ec);
+    }
+    fs::create_directories(dir, ec);
+    std::ofstream vf((fs::path(dir) / ".stage_version").generic_string());
+    vf << version << "\n";
+}
+static bool stagingComplete(const std::string& dir, const std::string& prefix, int n, int version) {
+    int haveVer = -1;
+    if (!readStageVersion(dir, haveVer) || haveVer != version) return false;
     std::ifstream f((fs::path(dir) / ".done").generic_string());
     int have = -1;
     if (!(f >> have) || have != n) return false;
@@ -625,51 +687,84 @@ static bool stagingComplete(const std::string& dir, const std::string& prefix, i
 
 static void stageCkPlates(const ResolvedJob& rj, const ReadOptions& ro,
                           const std::function<void(const std::string&, double)>& report,
-                          const std::function<void(const std::string&)>& log) {
+                          const std::function<void(const std::string&)>& log,
+                          const CancelFn& cancelled) {
     const int N = (int)rj.seq.frames.size();
     const std::string dir = (fs::path(rj.jobDir) / "ck" / "plate").generic_string();
-    if (stagingComplete(dir, "plate", N)) { log("CorridorKey staging: plate frames already staged"); return; }
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir, ec);
+    if (stagingComplete(dir, "plate", N, kCkPlateStageVersion)) {
+        log("CorridorKey staging: plate frames already staged");
+        report("CorridorKey: plate frames already staged", 1.0);
+        return;
+    }
+    prepareStageDir(dir, kCkPlateStageVersion, "CorridorKey plates", log);
+    int reused = 0, computed = 0;
     for (int i = 0; i < N; ++i) {
+        throwIfCancelled(cancelled);
+        char b[64]; std::snprintf(b, sizeof b, "plate.%06d.exr", i);
+        const std::string path = (fs::path(dir) / b).generic_string();
+        if (fileExists(path)) {
+            ++reused;
+            report("CorridorKey: plate frame " + std::to_string(i + 1) + "/" + std::to_string(N) + " cached", (double)(i + 1) / (double)N);
+            continue;
+        }
         report("CorridorKey: staging plate " + std::to_string(i + 1) + "/" + std::to_string(N), (double)i / (double)N);
         ImageF lin = expandToFullFrame(readImageLinear(framePath(rj.seq, rj.seq.frames[i]), ro));
-        char b[64]; std::snprintf(b, sizeof b, "plate.%06d.exr", i);
-        writeRgbImage((fs::path(dir) / b).generic_string(), lin.w, lin.h, lin.rgb, WriteOptions{});
+        throwIfCancelled(cancelled);
+        writeAtomicRgbImage(path, lin.w, lin.h, lin.rgb, WriteOptions{});
+        ++computed;
+        report("CorridorKey: plate frame " + std::to_string(i + 1) + "/" + std::to_string(N) + " ready", (double)(i + 1) / (double)N);
     }
     writeStagingMarker(dir, N);
+    log("CorridorKey staging: plate frames ready (" + std::to_string(computed) + " computed, " + std::to_string(reused) + " reused)");
 }
 
 static void stageCkHints(const ResolvedJob& rj, const JobSpec& spec, ModelSet& ms, const ReadOptions& ro,
                          const std::function<void(const std::string&, double)>& report,
-                         const std::function<void(const std::string&)>& log) {
+                         const std::function<void(const std::string&)>& log,
+                         const CancelFn& cancelled) {
     const int N = (int)rj.seq.frames.size();
     const std::string dir = (fs::path(rj.jobDir) / "ck" / "hint").generic_string();
-    if (stagingComplete(dir, "hint", N)) { log("CorridorKey staging: hint frames already staged"); return; }
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir, ec);
     const bool fromVit = (spec.refiner == "vitmatte_ck");
+    const std::string label = fromVit ? "CorridorKey hint (ViTMatte)" : "CorridorKey hint (SAM mask)";
+    if (stagingComplete(dir, "hint", N, kCkHintStageVersion)) {
+        log("CorridorKey staging: hint frames already staged");
+        report(label + ": hint frames already staged", 1.0);
+        return;
+    }
+    prepareStageDir(dir, kCkHintStageVersion, "CorridorKey hints", log);
+    int reused = 0, computed = 0;
     for (int i = 0; i < N; ++i) {
+        throwIfCancelled(cancelled);
         const int f = rj.seq.frames[i];
+        char b[64]; std::snprintf(b, sizeof b, "hint.%06d.exr", i);
+        const std::string path = (fs::path(dir) / b).generic_string();
+        const std::string status = label + ": frame " + std::to_string(f) + " (" + std::to_string(i + 1) + "/" + std::to_string(N) + ")";
+        if (fileExists(path)) {
+            ++reused;
+            report(status + " cached", (double)(i + 1) / (double)N);
+            continue;
+        }
+        report(status, (double)i / (double)N);
+        const double tFrame = nowMs();
         ImageF meta = readImageInfo(framePath(rj.seq, f));
         const int fullW = std::max(meta.full_w, meta.w), fullH = std::max(meta.full_h, meta.h);
         const int ox = meta.data_x - meta.full_x, oy = meta.data_y - meta.full_y;
-        report(std::string(fromVit ? "CorridorKey hint (ViTMatte): frame " : "CorridorKey hint (SAM mask): frame ") + std::to_string(f) +
-               " (" + std::to_string(i + 1) + "/" + std::to_string(N) + ")", (double)i / (double)N);
         MaskF m; int mw = 0, mh = 0;
         m.a = readGrayRaw(maskPath(rj.jobDir, f), &mw, &mh); m.w = mw; m.h = mh;
         std::vector<float> vals; int w = 0, h = 0;
+        int tiles = 0;
         if (fromVit) {
             ImageF img = readImage(framePath(rj.seq, f), ro);
+            throwIfCancelled(cancelled);
             if (img.w != m.w || img.h != m.h) throw std::runtime_error("mask cache size mismatch at frame " + std::to_string(f));
-            vals = refineAlpha(ms, spec, img, m, spec.modelsDir, spec.useCuda, spec.threads);
+            vals = refineAlpha(ms, spec, img, m, spec.modelsDir, spec.useCuda, spec.threads,
+                               cancelled, kHintTileMaxGrid, &tiles);
             w = img.w; h = img.h;
         } else {
             if (mw != meta.w || mh != meta.h) throw std::runtime_error("mask cache size mismatch at frame " + std::to_string(f));
             vals = m.a; w = mw; h = mh;
         }
+        throwIfCancelled(cancelled);
         std::vector<float> out;
         if (w == fullW && h == fullH && ox == 0 && oy == 0) {
             out = std::move(vals);
@@ -684,33 +779,52 @@ static void stageCkHints(const ResolvedJob& rj, const JobSpec& spec, ModelSet& m
             }
         }
         WriteOptions wo; wo.bits = 16; wo.gray_channel = "Y";
-        char b[64]; std::snprintf(b, sizeof b, "hint.%06d.exr", i);
-        writeGray((fs::path(dir) / b).generic_string(), fullW, fullH, out, wo);
+        writeAtomicGrayOpts(path, fullW, fullH, out, wo);
+        ++computed;
+        char lb[220];
+        std::snprintf(lb, sizeof lb, "%s: frame %d done in %.1f s (%d tile%s)", label.c_str(), f, (nowMs() - tFrame) / 1000.0,
+                      tiles, tiles == 1 ? "" : "s");
+        log(lb);
+        report(status + " done", (double)(i + 1) / (double)N);
     }
     writeStagingMarker(dir, N);
+    log("CorridorKey staging: hint frames ready (" + std::to_string(computed) + " computed, " + std::to_string(reused) + " reused)");
 }
 
 // Automated chroma hint: per-frame rough foreground matte (1 = keep/non-screen, 0 = blue/green screen) derived from
 // the staged plate frames with the shared chroma detector. Frames without a detected screen get an all-foreground hint.
 static void stageAutoChromaHints(const ResolvedJob& rj, const JobSpec& spec, const ReadOptions& ro,
                                  const std::function<void(const std::string&, double)>& report,
-                                 const std::function<void(const std::string&)>& log) {
+                                 const std::function<void(const std::string&)>& log,
+                                 const CancelFn& cancelled) {
     (void)spec; (void)ro;
     const int N = (int)rj.seq.frames.size();
     const std::string dir = (fs::path(rj.jobDir) / "ck" / "hint").generic_string();
-    if (stagingComplete(dir, "hint", N)) { log("CorridorKey staging: auto chroma hint frames already staged"); return; }
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir, ec);
+    if (stagingComplete(dir, "hint", N, kCkHintStageVersion)) {
+        log("CorridorKey staging: auto chroma hint frames already staged");
+        report("Auto chroma hint: frames already staged", 1.0);
+        return;
+    }
+    prepareStageDir(dir, kCkHintStageVersion, "CorridorKey auto chroma hints", log);
     const std::string plateDir = (fs::path(rj.jobDir) / "ck" / "plate").generic_string();
-    int nDet = 0;
+    int nDet = 0, reused = 0, computed = 0;
     for (int i = 0; i < N; ++i) {
-        report("Auto chroma hint: frame " + std::to_string(rj.seq.frames[(size_t)i]) + " (" + std::to_string(i + 1) + "/" + std::to_string(N) + ")", (double)(i + 1) / (double)N);
+        throwIfCancelled(cancelled);
+        char b[64]; std::snprintf(b, sizeof b, "hint.%06d.exr", i);
+        const std::string path = (fs::path(dir) / b).generic_string();
+        if (fileExists(path)) {
+            ++reused;
+            report("Auto chroma hint: frame " + std::to_string(rj.seq.frames[(size_t)i]) + " cached (" + std::to_string(i + 1) + "/" + std::to_string(N) + ")", (double)(i + 1) / (double)N);
+            continue;
+        }
+        report("Auto chroma hint: frame " + std::to_string(rj.seq.frames[(size_t)i]) + " (" + std::to_string(i + 1) + "/" + std::to_string(N) + ")", (double)i / (double)N);
         char pb[64]; std::snprintf(pb, sizeof pb, "plate.%06d.exr", i);
         const std::string pp = (fs::path(plateDir) / pb).generic_string();
         ImageF img = readImage(pp, ReadOptions{});   // staged plate is scene-linear EXR -> readImage gives display sRGB
+        throwIfCancelled(cancelled);
         std::vector<float> hint;
         ChromaInfo ci = buildChromaHint(img.rgb.data(), img.w, img.h, hint);
+        throwIfCancelled(cancelled);
         if (ci.detected) ++nDet;
         if (i == 0 || ci.detected) {
             char lb[160];
@@ -719,11 +833,13 @@ static void stageAutoChromaHints(const ResolvedJob& rj, const JobSpec& spec, con
                           "");
             log(lb);
         }
-        char b[64]; std::snprintf(b, sizeof b, "hint.%06d.exr", i);
         WriteOptions wo; wo.bits = 16; wo.gray_channel = "Y";
-        writeGray((fs::path(dir) / b).generic_string(), img.w, img.h, hint, wo);
+        writeAtomicGrayOpts(path, img.w, img.h, hint, wo);
+        ++computed;
+        report("Auto chroma hint: frame " + std::to_string(rj.seq.frames[(size_t)i]) + " done (" + std::to_string(i + 1) + "/" + std::to_string(N) + ")", (double)(i + 1) / (double)N);
     }
-    log("auto chroma hint: " + std::to_string(nDet) + "/" + std::to_string(N) + " frame(s) with a detected screen colour");
+    log("auto chroma hint: " + std::to_string(nDet) + "/" + std::to_string(N) + " frame(s) with a detected screen colour (" +
+        std::to_string(computed) + " computed, " + std::to_string(reused) + " reused)");
     writeStagingMarker(dir, N);
 }
 
@@ -947,6 +1063,7 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
     JobResult res;
     const double tStart = nowMs();
     auto cancelled = [&]() { return cb.cancel && cb.cancel->load(); };
+    CancelFn cancelFn = [&]() -> bool { return cancelled(); };
 
     auto log = [&](const std::string& s) {
         appendJobLog(rj.jobDir, s);
@@ -1192,6 +1309,18 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
                 }
             }
             ms.releaseText();
+            const bool hadSam = ms.hasSam31();
+            ms.releaseSam31();
+            if (hadSam) {
+                std::string msg = "released SAM 3.1 session before refine/hint stage";
+                double freeMB = 0, totalMB = 0;
+                if (gpuMemInfoMB(freeMB, totalMB)) {
+                    char vb[128];
+                    std::snprintf(vb, sizeof vb, " (GPU free %.0f / %.0f MB)", freeMB, totalMB);
+                    msg += vb;
+                }
+                log(msg);
+            }
         }
         res.maskMs = nowMs() - tMask;
         report("Masks ready");
@@ -1210,14 +1339,24 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
                 doneUnits += N;
                 report("Alpha cached");
             } else {
-                stageCkPlates(rj, ro, reportFrac, log);
                 const bool withHint = (spec.promptType != "none");
+                const double plateW = 0.05;
+                const double hintW = withHint ? (autoHint ? (1.0 - plateW) : 0.55) : 0.0;
+                const double ckBase = autoHint ? 0.0 : (withHint ? (plateW + hintW) : plateW);
+                const double ckSpan = 1.0 - ckBase;
+                auto mapReport = [&](double base, double span) {
+                    return [&, base, span](const std::string& s, double frac) {
+                        double f = std::max(0.0, std::min(1.0, frac));
+                        reportFrac(s, base + span * f);
+                    };
+                };
+                stageCkPlates(rj, ro, mapReport(0.0, plateW), log, cancelFn);
                 if (withHint) {
                     if (autoHint) {
-                        stageAutoChromaHints(rj, spec, ro, reportFrac, log);
+                        stageAutoChromaHints(rj, spec, ro, mapReport(plateW, 1.0 - plateW), log, cancelFn);
                         doneUnits += (double)N;
                     } else {
-                        stageCkHints(rj, spec, ms, ro, reportFrac, log);
+                        stageCkHints(rj, spec, ms, ro, mapReport(plateW, hintW), log, cancelFn);
                     }
                 }
                 if (cancelled()) { finish(false, true, "cancelled", ""); return res; }
@@ -1237,9 +1376,10 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
                 auto onProg = [&](int done, int total, double el) {
                     int tot = total > 0 ? total : N;
                     char b[64]; std::snprintf(b, sizeof b, "%.1f", el);
-                    reportFrac("CorridorKey: " + std::to_string(done) + "/" + std::to_string(tot) + " frames (" + b + " s)", tot > 0 ? (double)done / (double)tot : 0.0);
+                    double frac = tot > 0 ? std::max(0.0, std::min(1.0, (double)done / (double)tot)) : 0.0;
+                    reportFrac("CorridorKey: " + std::to_string(done) + "/" + std::to_string(tot) + " frames (" + b + " s)", ckBase + ckSpan * frac);
                 };
-                reportFrac("CorridorKey: starting worker", 0.0);
+                reportFrac("CorridorKey: starting worker", ckBase);
                 CkResult cr = CkWorker::get().runJob(cj, cb.cancel, onProg, log);
                 if (cr.cancelled) { finish(false, true, "cancelled", ""); return res; }
                 if (!cr.ok) throw std::runtime_error(cr.error.empty() ? "CorridorKey failed" : cr.error);
@@ -1289,7 +1429,8 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
                 MaskF m; int mw = 0, mh = 0;
                 m.a = readGrayRaw(maskPath(rj.jobDir, f), &mw, &mh); m.w = mw; m.h = mh;
                 if (mw != img.w || mh != img.h) throw std::runtime_error("mask cache size mismatch at frame " + std::to_string(f) + " (delete the job cache and re-bake)");
-                std::vector<float> alpha = refineAndPost(ms, spec, img, m, spec.modelsDir, spec.useCuda, spec.threads);
+                std::vector<float> alpha = refineAndPost(ms, spec, img, m, spec.modelsDir, spec.useCuda, spec.threads, cancelFn);
+                throwIfCancelled(cancelFn);
                 if (spec.temporalSmooth > 0.0f && hasPrev && prevAlpha.size() == alpha.size()) temporalBlend(alpha, prevAlpha, spec.temporalSmooth);
                 if (spec.temporalSmooth > 0.0f) { prevAlpha = alpha; hasPrev = true; }
                 writeAtomicGray(ap, img.w, img.h, alpha);
@@ -1365,6 +1506,11 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
             doneMsg += c;
         }
         if (cb.status) cb.status(doneMsg, 1.0);
+        return res;
+    } catch (const JobCancelled&) {
+        log("job cancelled");
+        finish(false, true, "cancelled", "");
+        if (cb.status) cb.status("cancelled", 0.0);
         return res;
     } catch (const std::exception& e) {
         log(std::string("job ERROR: ") + e.what());

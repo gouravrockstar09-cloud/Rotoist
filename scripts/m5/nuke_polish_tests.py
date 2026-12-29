@@ -778,14 +778,128 @@ def test_keying_hints_and_range():
     manif = manifests(cache)
     vck = [m for m in manif if (m.get("refiner") or {}).get("mode") == "vitmatte_ck"]
     ck0 = ((vck[0].get("corridorkey") or {}) if vck else {})
-    check("CK9b Standard run auto-detects the subject hint (SAM), saves hint_subject.png, runs ViTMatte → CorridorKey with hint frames and writes combined EXRs",
+    vlogs = sorted(glob.glob(cache + "/work/engine_cache/jobs/*/log.txt"))
+    vlog = open(vlogs[0], encoding="utf-8", errors="replace").read() if vlogs else ""
+    check("CK9b Standard run auto-detects the subject hint (SAM), saves hint_subject.png, runs ViTMatte -> CorridorKey with hint frames and writes combined EXRs",
           str(st).startswith("done:") and os.path.isfile(hmask) and bool(ho.get("label"))
           and str((sel2.get("green_screen") or {}).get("key") or "") in ("green", "blue")
           and pl2.get("refiner") == "vitmatte_ck" and str((pj2.get("objects") or [{}])[0].get("mask_rel")) == "analysis/selection/hint_subject.png"
           and files == ["subject_hint_standard.0000.exr", "subject_hint_standard.0001.exr"] and len(vck) == 1
           and ck0.get("hint_from") == "vitmatte" and ck0.get("hint_frames") is True
+          and "released SAM 3.1 session before refine/hint stage" in vlog
+          and "CorridorKey hint (ViTMatte): frame" in vlog
           and ("keying range" not in str(st)),   # all frames detected -> no skipped frames note
-          "%.1fs | %s | hint=%s (%s) | files=%s | hint_from=%s" % (el, str(st)[:100], ho.get("label"), ho.get("category"), files, ck0.get("hint_from")))
+          "%.1fs | %s | hint=%s (%s) | files=%s | hint_from=%s | sam_release=%s" % (
+              el, str(st)[:100], ho.get("label"), ho.get("category"), files, ck0.get("hint_from"),
+              "released SAM 3.1 session before refine/hint stage" in vlog))
+    nuke.delete(g); nuke.delete(r)
+
+
+def test_hint_cancel_resume():
+    import rotoist_simple
+    log("== P9. Subject-hint ViTMatte: cooperative cancel, resumable hint staging, capped tiles/coarse hair context ==")
+    seq = POL + "/p9_cancel_seq"
+    fresh_dir(seq)
+    src_png = PLATE + "/plate.000000.png"
+    for i in range(4):
+        shutil.copyfile(src_png, seq + "/f.%04d.png" % i)
+    cache = POL + "/p9_cancel_cache"
+    fresh_dir(cache)
+    os.makedirs(cache + "/analysis/selection", exist_ok=True)
+    mask_path = cache + "/analysis/selection/hint_subject.png"
+    subprocess.run([PY, "-c",
+                    "import sys; from PIL import Image, ImageDraw; "
+                    "im=Image.new('L',(2048,1080),0); ImageDraw.Draw(im).ellipse((100,50,1900,1030),fill=255); "
+                    "im.save(sys.argv[1])", mask_path], check=True, timeout=60)
+    r = make_read(seq + "/f.####.png", 0, 3)
+    g = rotoist_simple.create(connect_selected=False)
+    g.setName("RotoistHintCancel", uncollide=True)
+    g.setInput(0, r)
+    rotoist_simple.range_from_input(g)
+    g["cache_dir"].setValue(cache)
+    g["quality"].setValue("Standard")
+    g["chroma_keyer"].setValue("CorridorKey + subject hint")
+    rotoist_simple.knob_changed(g, g.knob("chroma_keyer"))
+    sel = json.loads(str(g["selection_json"].value() or "{}"))
+    sel.setdefault("green_screen", {})["hint"] = "subject"
+    sel["hint_object"] = {"label": "subject", "category": "object", "confidence": 0.5,
+                          "mask_rel": "analysis/selection/hint_subject.png", "source": "auto_hint"}
+    rotoist_simple._set_json_knob(g, "selection_json", sel)
+    orig_cfg = rotoist_simple._configure_engine
+    orig_poll = rotoist_simple._poll_engine
+
+    def cfg_no_track(*a, **kw):
+        eng = orig_cfg(*a, **kw)
+        rotoist_simple._set_eng(eng, "Track", False)   # keep the same hint mask on all 4 test frames
+        return eng
+
+    state = {"cancel_t0": None, "hints_at_cancel": 0, "saw_hint_status": False}
+
+    def poll_hook(node, job):
+        orig_poll(node, job)
+        if job.get("cancelled"):
+            return
+        try:
+            st = str(rotoist_simple._inner(node, "Engine").knob("Status").value() or "")
+        except Exception:
+            st = ""
+        if "CorridorKey hint (ViTMatte)" in st:
+            state["saw_hint_status"] = True
+        if state["cancel_t0"] is None:
+            hints = glob.glob(cache + "/work/engine_cache/jobs/*/ck/hint/hint.*.exr")
+            if hints:
+                state["hints_at_cancel"] = len(hints)
+                state["cancel_t0"] = time.time()
+                rotoist_simple.cancel(node)
+
+    try:
+        rotoist_simple._configure_engine = cfg_no_track
+        rotoist_simple._poll_engine = poll_hook
+        t0 = time.time()
+        st1 = rotoist_simple.run(g)
+        el1 = time.time() - t0
+    finally:
+        rotoist_simple._poll_engine = orig_poll
+    cancel_el = (time.time() - state["cancel_t0"]) if state["cancel_t0"] else 99.0
+    hint_files1 = glob.glob(cache + "/work/engine_cache/jobs/*/ck/hint/hint.*.exr")
+    hint_dir = os.path.dirname(hint_files1[0]) if hint_files1 else ""
+    done1 = bool(hint_dir and os.path.exists(hint_dir + "/.done"))
+    out1 = glob.glob(cache + "/out/keying/subject_hint_standard/*.exr")
+    snap1 = json.loads(str(g["progress_json"].value() or "{}")) if g.knob("progress_json") else {}
+    check("HC1 Cancel during ViTMatte hint stage stops promptly (engine acknowledged; partial hint kept, no .done, no CK/outputs)",
+          str(st1).startswith("cancelled") and g["job_running"].value() == 0 and snap1.get("state") == "cancelled"
+          and state["saw_hint_status"] and state["cancel_t0"] is not None
+          and 1 <= len(hint_files1) < 4 and not done1 and not out1 and cancel_el < 12.0,
+          "%.1fs total, %.2fs after cancel | %s | hints=%d done=%s out=%d status=%s" % (
+              el1, cancel_el, str(st1)[:80], len(hint_files1), done1, len(out1), snap1.get("state")))
+    log_paths = sorted(glob.glob(cache + "/work/engine_cache/jobs/*/log.txt"))
+    log1 = open(log_paths[0], encoding="utf-8", errors="replace").read() if log_paths else ""
+    h0_path = hint_dir + "/hint.000000.exr" if hint_dir else ""
+    h0_bytes = open(h0_path, "rb").read() if h0_path and os.path.isfile(h0_path) else b""
+    h0_mtime = os.path.getmtime(h0_path) if h0_path and os.path.isfile(h0_path) else 0.0
+    # resume the same plan: completed hint frame(s) must be reused, remaining hints + CorridorKey finish normally
+    try:
+        t0 = time.time()
+        st2 = rotoist_simple.run(g)
+        el2 = time.time() - t0
+    finally:
+        rotoist_simple._configure_engine = orig_cfg
+    log2 = open(log_paths[0], encoding="utf-8", errors="replace").read() if log_paths else ""
+    hint_files2 = sorted(hint_dir + "/hint.%06d.exr" % i for i in range(4)) if hint_dir else []
+    h0_same = bool(h0_path and os.path.isfile(h0_path) and open(h0_path, "rb").read() == h0_bytes
+                   and abs(os.path.getmtime(h0_path) - h0_mtime) < 0.01)
+    out2 = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/subject_hint_standard/*.exr"))
+    check("HC2 Rerun after cancel resumes staged hint frames (reused, byte-identical) and completes CorridorKey outputs",
+          str(st2).startswith("done:") and g["ready"].value() == 1
+          and len(hint_files1) >= 1 and all(os.path.isfile(p) for p in hint_files2)
+          and ("%d reused" % len(hint_files1)) in log2 and h0_same and len(out2) == 4,
+          "%.1fs | %s | reused=%d | h0_same=%s | out=%s" % (el2, str(st2)[:90], len(hint_files1), h0_same, out2))
+    # tile cap + coarse context: old hair pass was 5x full grid (45 tiles for this 2K mask); new is <= 15
+    import re
+    tile_counts = [int(x) for x in re.findall(r"CorridorKey hint \(ViTMatte\): frame \d+ done in [0-9.]+ s \((\d+) tiles?\)", log2)]
+    check("HC3 Hint tiling capped + coarse single-window context pass (<= 15 ViTMatte tiles/frame on this mask, not 45)",
+          bool(tile_counts) and max(tile_counts) <= 15 and ("job cancelled" in log2) and ("job ERROR" not in log2),
+          "tiles=%s | log_cancelled=%s" % (tile_counts, "job cancelled" in log2))
     nuke.delete(g); nuke.delete(r)
 
 
@@ -935,7 +1049,7 @@ def main():
     if os.path.isdir(POL):
         shutil.rmtree(POL, ignore_errors=True)
     os.makedirs(POL, exist_ok=True)
-    for fn in (test_create_reads, test_resume_and_labels, test_auto_probe, test_refine_backend, test_manual_chroma_keyer, test_keying_hints_and_range, test_variant_preservation_and_aov, test_pale_backdrop_range):
+    for fn in (test_create_reads, test_resume_and_labels, test_auto_probe, test_refine_backend, test_manual_chroma_keyer, test_keying_hints_and_range, test_hint_cancel_resume, test_variant_preservation_and_aov, test_pale_backdrop_range):
         try:
             fn()
         except Exception:
