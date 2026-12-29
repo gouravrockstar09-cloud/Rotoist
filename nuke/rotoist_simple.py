@@ -1042,7 +1042,7 @@ def _set_preview_read_pattern(node, pat, first, last, reload=True):
             rd["origfirst"].setValue(int(first))
             rd["origlast"].setValue(int(last))
             rd["frame_mode"].setValue("start at")
-            rd["frame"].setValue(int(first))
+            rd["frame"].setValue(str(int(first)))
         except Exception:
             pass
         if rd.knob("before"):
@@ -1061,6 +1061,46 @@ def _set_preview_read_pattern(node, pat, first, last, reload=True):
         return False
 
 
+def _baked_span(node, cache, selection=None):
+    """Frame span of the baked mattes: the detected keying span for green-screen keying, else the node range.
+
+    Automatic keying range writes outputs only for the frames that contain the screen (e.g. 12-39 inside a
+    1-84 node range). Readers and the node preview must use that baked span instead of checking/holding the
+    full node range (which made frames outside the span black and made Create Reads report 'missing')."""
+    try:
+        first, last = int(node["range_first"].value()), int(node["range_last"].value())
+    except Exception:
+        return 1, 1
+    if last < first:
+        first, last = last, first
+    try:
+        sel = selection if selection is not None else _json_knob(node, "selection_json", None)
+        if not ((sel or {}).get("green_screen") or {}).get("enabled"):
+            return first, last
+        kr = _load_keying_range(cache)
+        if isinstance(kr, dict) and kr:
+            try:
+                kf, kl = int(kr.get("first")), int(kr.get("last"))
+                nf, nl = int(kr.get("node_first", first)), int(kr.get("node_last", last))
+                if nf == first and nl == last and first <= kf <= kl <= last:
+                    return kf, kl
+            except Exception:
+                pass
+        try:
+            pj = _json_knob(node, "plan_json", None) or {}
+            pr = pj.get("keying_range") or {}
+            if pr:
+                kf, kl = int(pr.get("first")), int(pr.get("last"))
+                nf, nl = int(pr.get("node_first", first)), int(pr.get("node_last", last))
+                if nf == first and nl == last and first <= kf <= kl <= last:
+                    return kf, kl
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return first, last
+
+
 def _update_preview_read(node):
     cache = _cache_dir(node)
     rd = _inner(node, "Read_preview")
@@ -1069,8 +1109,7 @@ def _update_preview_read(node):
     it = _current_preview_item(node)
     if not it:
         return
-    first = int(node["range_first"].value())
-    last = int(node["range_last"].value())
+    first, last = _baked_span(node, cache)
     pat = cache + "/" + str(it.get("rel", "")).lstrip("/")
     _set_preview_read_pattern(node, pat, first, last, reload=True)
 
@@ -3348,13 +3387,16 @@ def _items_from_disk(node, cache):
         except Exception:
             pass
     valid, missing = [], []
+    # For automatic keying range the outputs exist only on the keyed span (e.g. 12-39 inside 1-84):
+    # validate first and last frames of that baked span, not the full node range.
+    span_first, span_last = _baked_span(node, cache, sel)
     for it in items:
         rel = str(it.get("rel") or "").lstrip("/")
         if not rel:
             continue
         pat = cache + "/" + rel
         # check first and last frame (fast, avoids reading a broken/partial series)
-        ok = os.path.isfile(_format_frame_path(pat, first)) and os.path.isfile(_format_frame_path(pat, last))
+        ok = os.path.isfile(_format_frame_path(pat, span_first)) and os.path.isfile(_format_frame_path(pat, span_last))
         if ok:
             valid.append(it)
         else:
@@ -3441,7 +3483,7 @@ def _configure_reader_group(grp, pat, first, last, label, cache, item):
     except Exception:
         pass
     for k, v in (("first", first), ("last", last), ("origfirst", first), ("origlast", last),
-                 ("frame_mode", "start at"), ("frame", first), ("before", "black"), ("after", "black"), ("on_error", "black")):
+                 ("frame_mode", "start at"), ("frame", str(int(first))), ("before", "black"), ("after", "black"), ("on_error", "black")):
         try:
             if rd.knob(k):
                 rd[k].setValue(v)
@@ -3552,7 +3594,7 @@ def make_reads(node, quiet=False):
     summary = {"created": 0, "updated": 0, "removed_legacy": 0, "stale": 0, "missing": [], "readers": [], "healed": False,
                "viewer": False}
     try:
-        first, last = int(node["range_first"].value()), int(node["range_last"].value())
+        first, last = _baked_span(node, cache)
         parent = _parent_context(node)
         valid, missing, healed = _items_from_disk(node, cache)
         summary["missing"] = missing

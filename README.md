@@ -89,7 +89,7 @@ Both reuses the same per-object results. Outputs are EXR single-channel `A`, hal
   `Read_matte` → `Matte_rgba` Expression RGB=A, alpha=A → `Output1`) plus a `Rotoist_cache_<node>` backdrop. Every call
   is stateless: it derives outputs from the current plan + files on disk, creates/recreates deleted readers, updates +
   reloads existing ones, removes stale readers and cleans up old nodes that the previous version placed inside the
-  Rotoist Group. Clicking the button also connects the primary reader (Combined first) to the active Viewer input A.
+  Rotoist Group. Clicking the button also connects the primary reader (Combined first) to the active Viewer input A. For green-screen keying with automatic keying range, the reader group's frame range (and the node's preview Read) uses the detected keyed span - e.g. frames 12–39 of a 1–84 node range - instead of holding the full node range with black/missing frames outside it.
 
 ### Cache layout (created automatically)
 

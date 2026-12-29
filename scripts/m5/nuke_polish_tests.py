@@ -588,6 +588,36 @@ def test_keying_hints_and_range():
           and ck0.get("hint_frames") is True and len(hint_files) == 2
           and ("keying range 2\u20133 (2 of 6 frames)" in str(st)),
           "%.1fs | %s | files=%s | kr=%s..%s | hint_from=%s hint_files=%d" % (el, str(st)[:120], files, kr.get("first"), kr.get("last"), ck0.get("hint_from"), len(hint_files)))
+    # keying-range readers + preview must use the keyed span 2-3, not the node range 0-5
+    def _reader_info(node, label="Combined"):
+        grp = nuke.root().node("Read_%s_%s" % (node.name(), label))
+        rd = grp.node("Read_matte") if grp is not None else None
+        return grp, rd
+    rdg, rdm = _reader_info(g)
+    pvr = rotoist_simple._inner(g, "Read_preview")
+    check("CK7e automatic keying-range readers: auto reader + node preview use keyed span 2-3 (not black 0-5 range)",
+          rdg is not None and rdm is not None
+          and int(rdm["first"].value()) == 2 and int(rdm["last"].value()) == 3
+          and int(rdm["origfirst"].value()) == 2 and int(rdm["origlast"].value()) == 3
+          and str(rdm["frame"].value()) == "2" and str(rdm["frame_mode"].value()) == "start at"
+          and "frames 2\u20133" in str(rdg["label"].value())
+          and pvr is not None and int(pvr["first"].value()) == 2 and int(pvr["last"].value()) == 3,
+          "reader=%s preview=%s/%s label=%s" % (
+              (rdm["first"].value(), rdm["last"].value(), rdm["frame"].value()) if rdm is not None else None,
+              pvr["first"].value() if pvr is not None else None,
+              pvr["last"].value() if pvr is not None else None,
+              str(rdg["label"].value()) if rdg is not None else None))
+    if rdg is not None:
+        nuke.delete(rdg)
+    readers_cr = rotoist_simple.make_reads(g)
+    rdg2, rdm2 = _reader_info(g)
+    st_cr = str(g["status"].value())
+    check("CK7f Create Reads on keyed cache creates reader with updated frame range 2-3 and no missing mattes",
+          len(readers_cr) == 1 and rdg2 is not None and rdm2 is not None
+          and int(rdm2["first"].value()) == 2 and int(rdm2["last"].value()) == 3
+          and str(rdm2["frame"].value()) == "2"
+          and st_cr.startswith("Create Reads: created 1") and "missing" not in st_cr,
+          "readers=%d status=%s" % (len(readers_cr), st_cr))
     # rerun same plan: keying range reused (no re-probe / re-scan), outputs intact
     t0 = time.time()
     st2 = rotoist_simple.run(g)
@@ -597,6 +627,16 @@ def test_keying_hints_and_range():
           str(st2).startswith("done:") and el2 < 15.0 and int(kr2.get("first", -1)) == 2 and int(kr2.get("last", -1)) == 3
           and sorted(os.path.basename(p) for p in glob.glob(cache + "/out/combined/combined.*.exr")) == ["combined.0002.exr", "combined.0003.exr"],
           "%.1fs | %s" % (el2, str(st2)[:110]))
+    # genuinely missing frame inside the keyed span must still be reported as missing
+    try:
+        os.remove(cache + "/out/combined/combined.0003.exr")
+    except Exception:
+        pass
+    valid7, miss7, _heal7 = rotoist_simple._items_from_disk(g, cache)
+    readers7g = rotoist_simple.make_reads(g, quiet=True)
+    check("CK7g missing frame inside keyed span is still detected (missing: Combined, no reader)",
+          valid7 == [] and miss7 == ["Combined"] and readers7g == [],
+          "valid=%s missing=%s readers=%s" % ([x.get("label") for x in valid7], miss7, len(readers7g)))
     nuke.delete(g); nuke.delete(r)
 
     # ---- CK8: 14-frame sequence (coarse probe > 12 frames): screen on frames 4..7 -> probe window 3..9, exact span 4..7
@@ -632,6 +672,21 @@ def test_keying_hints_and_range():
           and len(psa.get("samples") or []) == 9
           and ("keying range 4\u20137 (4 of 14 frames)" in str(st)),
           "%.1fs | %s | plates=%s | files=%s | kr=%s..%s" % (el, str(st)[:120], plates[:2] + ["..."] + plates[-1:] if plates else [], files, kr.get("first"), kr.get("last")))
+    rdg8, rdm8 = _reader_info(g)
+    readers8 = rotoist_simple.make_reads(g)
+    st8 = str(g["status"].value())
+    pvr8 = rotoist_simple._inner(g, "Read_preview")
+    check("CK8b keyed range 4-7 (of 0-13): auto/manual Create Reads + preview use updated range 4-7, no missing; reader visible-ready",
+          rdg8 is not None and rdm8 is not None and len(readers8) == 1
+          and int(rdm8["first"].value()) == 4 and int(rdm8["last"].value()) == 7
+          and int(rdm8["origfirst"].value()) == 4 and int(rdm8["origlast"].value()) == 7
+          and "frames 4\u20137" in str(rdg8["label"].value())
+          and pvr8 is not None and int(pvr8["first"].value()) == 4 and int(pvr8["last"].value()) == 7
+          and st8.startswith("Create Reads: created 0, updated 1 reader") and "missing" not in st8,
+          "reader=%s preview=%s/%s status=%s" % (
+              (rdm8["first"].value(), rdm8["last"].value()) if rdm8 is not None else None,
+              pvr8["first"].value() if pvr8 is not None else None,
+              pvr8["last"].value() if pvr8 is not None else None, st8))
     nuke.delete(g); nuke.delete(r)
 
     # ---- CK9: subject hint auto-detection: Rough = SAM mask -> CorridorKey (0.75), Standard = ViTMatte -> CorridorKey (0.90)

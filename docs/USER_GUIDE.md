@@ -316,8 +316,7 @@ Only the cache folder is needed; Rotoist creates:
   backdrop (delete them and press Create Reads → they come back), updates + reloads existing readers, removes stale
   readers when outputs change, and cleans up old helper nodes that earlier versions placed inside the Rotoist Group.
   Clicking the button also connects the primary reader (Combined first, else first object) to the active Viewer input A;
-  the automatic post-Run refresh is silent and does not hijack the Viewer. Missing first/last frames are reported and
-  skipped; clear status/log/tprint feedback is shown on every click.
+  the automatic post-Run refresh is silent and does not hijack the Viewer. The reader's internal `Read_matte` frame range and the node's preview Read use the **baked span**: for automatic keying range that is the detected keyed span (e.g. frames 12–39 of a 1–84 node range - the reader comes with updated first/last/frame settings and label `frames 12-39`, so skipped frames are neither checked nor held as black outside the keyed range); for normal object workflows it matches the node range. Missing first/last frames of the baked span are reported and skipped; clear status/log/tprint feedback is shown on every click.
 
 ---
 
@@ -480,6 +479,7 @@ US$20M revenue need paid seats). The CorridorKey 2.0 Nuke plugin was consulted f
 - **Resume:** same selection/quality/range/inputs reuses plate + engine per-frame caches and completed outputs; Cancel/errors keep progress; `start fresh` forces clean bake; changed plan clears work/out but keeps plate cache when inputs/range unchanged.
 - **Live preview:** during a bake the node preview switches to the active object's partial/completed matte; final preview choices are restored at the end.
 - **Estimates:** plan table shows an estimated bake time from `analysis/timing_history.json` (or a heuristic) and updates after each bake.
+- **Keying-range readers:** for automatic keying range, the reader group and preview Read frame range are updated to the detected keying span (not the full node range with black/missing frames).
 - **Create Reads:** root-level reader Groups `Read_<node>_<matte>` (Read ? Matte_rgba RGB=A ? Output) + backdrop; stateless/rebuildable, reloads on every click, cleans legacy hidden nodes inside the Group, removes stale readers; button connects primary reader to the Viewer.
 
 ---
