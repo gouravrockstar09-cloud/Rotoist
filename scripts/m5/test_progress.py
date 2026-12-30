@@ -196,10 +196,13 @@ def main():
           and data.get("key") == "blue" and hint_ok,
           "rc=%s cpp=%s py=%s range=%s..%s key=%s | %s" % (rc, det_c, py_det, kr_c.get("first"), kr_c.get("last"),
                                                           data.get("key"), hint_detail))
-    # CH8: native C++ per-frame FULL-FOREGROUND hint: blue reflection on foreground door stays foreground; no-screen frame is all foreground
+    # CH8: native C++ per-frame FULL-FOREGROUND hint: chroma base + tracked reflection-protection mask;
+    # protected reflection on the door stays foreground, unverified screen-coloured patch / backdrop stays background;
+    # no-screen frame is all foreground.
     fgseq = os.path.join(M5, "fg_cli_seq")
     fghint = os.path.join(M5, "fg_cli_hint")
-    for d in (fgseq, fghint):
+    fgprot = os.path.join(M5, "fg_cli_protect")
+    for d in (fgseq, fghint, fgprot):
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d, exist_ok=True)
     for f in range(3):
@@ -209,13 +212,19 @@ def main():
         else:
             a[:] = [25 / 255.0, 90 / 255.0, 220 / 255.0] # blue screen backdrop
             a[:, 0:260] = [120 / 255.0, 82 / 255.0, 50 / 255.0]      # foreground door
-            a[100:221, 0:101] = [25 / 255.0, 90 / 255.0, 220 / 255.0] # blue-screen reflection on the door
+            a[100:221, 0:101] = [25 / 255.0, 90 / 255.0, 220 / 255.0] # blue-screen reflection on the door (protected)
+            a[300:360, 180:240] = [25 / 255.0, 90 / 255.0, 220 / 255.0] # unverified border-touching screen patch (stays screen)
             yy3, xx3 = np.mgrid[0:360, 0:640]
             body3 = ((xx3 - 420) / 100.0) ** 2 + ((yy3 - 210) / 130.0) ** 2 <= 1
             a[body3] = [180 / 255.0, 140 / 255.0, 110 / 255.0]       # foreground character
         Image.fromarray(_u8(a)).save(os.path.join(fgseq, "f.%04d.png" % f))
+        pm = np.zeros((360, 640), dtype=np.uint8)
+        if f > 0:
+            pm[100:221, 0:101] = 255                  # tracked reflection-protection mask (object-verified)
+        Image.fromarray(pm).save(os.path.join(fgprot, "prot.%04d.png" % f))
     rr8 = subprocess.run([cli, "scan-chroma", "--sequence", os.path.join(fgseq, "f.%04d.png"),
-                          "--first", "0", "--last", "2", "--foreground-hint-out", os.path.join(fghint, "fg.####.png")],
+                          "--first", "0", "--last", "2", "--foreground-hint-out", os.path.join(fghint, "fg.####.png"),
+                          "--foreground-protect-mask", os.path.join(fgprot, "prot.####.png")],
                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     def _fg_hint(f):
         im = Image.open(os.path.join(fghint, "fg.%04d.png" % f))
@@ -224,16 +233,18 @@ def main():
     try:
         fh0 = _fg_hint(0); fh1 = _fg_hint(1); fh2 = _fg_hint(2)
         fg_ok = (float(fh0.mean()) > 0.999 and float(fh1[5:20, 600:635].mean()) < 0.05
-                 and float(fh1[150:170, 30:80].mean()) > 0.95     # reflection stays foreground
+                 and float(fh1[150:170, 30:80].mean()) > 0.95     # protected reflection stays foreground
+                 and float(fh1[330:350, 190:230].mean()) < 0.05   # unverified screen-coloured patch stays screen
                  and float(fh1[150:170, 180:240].mean()) > 0.95   # door foreground
                  and float(fh2[195:225, 405:435].mean()) > 0.95)  # character foreground
-        fg_detail = "f0=%.3f screen=%.3f refl=%.3f door=%.3f char=%.3f" % (
+        fg_detail = "f0=%.3f screen=%.3f refl=%.3f unverified=%.3f door=%.3f char=%.3f" % (
             float(fh0.mean()), float(fh1[5:20, 600:635].mean()), float(fh1[150:170, 30:80].mean()),
+            float(fh1[330:350, 190:230].mean()),
             float(fh1[150:170, 180:240].mean()), float(fh2[195:225, 405:435].mean()))
     except Exception as exc:
         fg_ok = False
         fg_detail = "foreground hint read error: %s" % exc
-    check("CH8 C++ per-frame full-foreground hint: no-screen frame all foreground; blue reflection on door stays foreground while screen backdrop is removed",
+    check("CH8 C++ per-frame full-foreground hint: no-screen all foreground; protected reflection stays foreground; unverified screen patch/backdrop stay screen",
           rr8.returncode == 0 and fg_ok, "rc=%s | %s" % (rr8.returncode, fg_detail))
 
     # ---- auto-tune configuration

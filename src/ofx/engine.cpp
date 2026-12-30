@@ -206,10 +206,10 @@ MaskF promptMask(ModelSet& ms, const JobSpec& spec, const ImageF& img, const std
         say(s);
         return out;
     }
-    if (spec.promptType == "maskfile") {
+    if (spec.promptType == "maskfile" || (spec.promptType == "fg_hint" && !spec.maskFile.empty())) {
         if (spec.maskFile.empty()) throw std::runtime_error("Mask file prompt: no file set");
         out.a = readMaskFile(spec.maskFile, w, h);
-        say("mask prompt from file: " + spec.maskFile);
+        say((spec.promptType == "fg_hint" ? "reflection protection mask from file: " : "mask prompt from file: ") + spec.maskFile);
         return out;
     }
     if (spec.promptType == "none")
@@ -434,6 +434,7 @@ ResolvedJob resolveJob(const JobSpec& specIn) {
         if (spec.promptType == "box" && !(spec.box[2] > spec.box[0] && spec.box[3] > spec.box[1])) throw std::runtime_error("Box prompt is empty (set Box x1/y1/x2/y2, normalized 0..1)");
         if (spec.promptType == "points" && spec.points.find_first_not_of(" \t\r\n") == std::string::npos) throw std::runtime_error("Points prompt is empty (format: 'x,y,+; x,y,-' normalized 0..1)");
         if (spec.promptType == "maskfile") { if (spec.maskFile.empty()) throw std::runtime_error("Mask file prompt: no file set"); if (!fileExists(spec.maskFile)) throw std::runtime_error("Mask file not found: " + spec.maskFile); }
+        if (spec.promptType == "fg_hint" && !spec.maskFile.empty() && !fileExists(spec.maskFile)) throw std::runtime_error("Foreground reflection protection mask not found: " + spec.maskFile);
     }
     if (!spec.inputOcioSpace.empty()) {
         OcioConfigInfo oi = ocioInspect(spec.ocioConfig);
@@ -640,7 +641,7 @@ static ImageF expandToFullFrame(const ImageF& in) {
 }
 
 static constexpr int kCkPlateStageVersion = 2;
-static constexpr int kCkHintStageVersion = 2;
+static constexpr int kCkHintStageVersion = 3;
 static constexpr int kHintTileMaxGrid = 4;   // caps full-res hint tiling; context hair pass is a single coarse window
 
 static void writeStagingMarker(const std::string& dir, int n) {
@@ -853,9 +854,11 @@ static void stageAutoChromaHints(const ResolvedJob& rj, const JobSpec& spec, con
     writeStagingMarker(dir, N);
 }
 
-// Per-frame rough FULL-FOREGROUND hint for CorridorKey keying: only the main screen backdrop is background; smaller
-// screen-coloured components on foreground objects (reflections on door/set) stay foreground. No SAM mask tracking:
-// a full-foreground mask is not a single object and SAM 3.1 tracking loses it across the shot (empty hints).
+// Per-frame rough FULL-FOREGROUND hint for CorridorKey keying: base = the per-frame chroma screen foreground (all
+// coherent screen-coloured components are background), optionally unioned with a SAM-tracked reflection-protection
+// mask (small foreground object/reflection region verified on the seed frame) so blue/green reflections on a door or
+// set stay foreground while real screen gaps stay background. No full-foreground mask tracking: a full-foreground
+// mask is not a single object and SAM 3.1 tracking loses it across the shot (empty hints).
 static void stageForegroundHints(const ResolvedJob& rj, const JobSpec& spec, const ReadOptions& ro,
                                  const std::function<void(const std::string&, double)>& report,
                                  const std::function<void(const std::string&)>& log,
@@ -886,16 +889,33 @@ static void stageForegroundHints(const ResolvedJob& rj, const JobSpec& spec, con
         ImageF img = readImage(pp, ReadOptions{});   // staged plate is scene-linear EXR -> readImage gives display sRGB
         throwIfCancelled(cancelled);
         std::vector<float> hint;
-        ChromaInfo ci = buildForegroundHint(img.rgb.data(), img.w, img.h, hint);
+        std::vector<float> protect;
+        if (!spec.maskFile.empty()) {
+            int mw = 0, mh = 0;
+            const std::string mp = maskPath(rj.jobDir, rj.seq.frames[(size_t)i]);
+            if (fileExists(mp)) {
+                protect = readGrayRaw(mp, &mw, &mh);
+                if (mw != img.w || mh != img.h) protect.clear();
+            }
+        }
+        ChromaInfo ci = buildForegroundHint(img.rgb.data(), img.w, img.h, hint, protect.empty() ? nullptr : &protect);
         throwIfCancelled(cancelled);
         if (ci.detected) ++nDet;
+        double protFrac = 0.0;
+        if (!protect.empty()) {
+            size_t pc = 0;
+            for (float v : protect) if (v > 0.5f) ++pc;
+            protFrac = (double)pc / (double)protect.size();
+        }
         {
-            char lb[220];
+            char lb[260];
             if (ci.detected) {
-                std::snprintf(lb, sizeof lb, "foreground hint frame %d: key=%s screen coverage=%d%% (reflections kept foreground)",
-                              rj.seq.frames[(size_t)i], ci.key.c_str(), (int)std::lround(ci.fraction * 100.0));
+                std::snprintf(lb, sizeof lb, "foreground hint frame %d: key=%s screen coverage=%d%% (reflection protection %s %.2f%% of frame)",
+                              rj.seq.frames[(size_t)i], ci.key.c_str(), (int)std::lround(ci.fraction * 100.0),
+                              protect.empty() ? "none" : "tracked mask", protFrac * 100.0);
             } else {
-                std::snprintf(lb, sizeof lb, "foreground hint frame %d: no screen (all-foreground hint)", rj.seq.frames[(size_t)i]);
+                std::snprintf(lb, sizeof lb, "foreground hint frame %d: no screen (all-foreground hint; reflection protection %s %.2f%%)",
+                              rj.seq.frames[(size_t)i], protect.empty() ? "none" : "tracked mask", protFrac * 100.0);
             }
             log(lb);
         }
@@ -1150,8 +1170,9 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
         const bool useCk = refinerNeedsCk(spec);
         const bool autoHint = (spec.promptType == "autohint");
         const bool fgHint = (spec.promptType == "fg_hint");
+        const bool fgTrack = fgHint && !spec.maskFile.empty();
         const bool perFrameHint = autoHint || fgHint;
-        const bool noPrompt = (spec.promptType == "none" || perFrameHint);
+        const bool noPrompt = (spec.promptType == "none" || autoHint || (fgHint && !fgTrack));
         const bool multi = (spec.promptType == "objects");
         const bool multiMaskStage = multi && seq.frames.size() > 1;   // tracker reuse only matters for several frames
         res.objects = multi ? (int)spec.objects.size() : 0;
@@ -1194,12 +1215,14 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
         };
 
         if (autoHint) {
-            log("prompt: autohint (CorridorKey auto chroma hint — no SAM mask stage; rough foreground hint computed per frame)");
+            log("prompt: autohint (CorridorKey auto chroma hint - no SAM mask stage; rough foreground hint computed per frame)");
         } else if (fgHint) {
-            log("prompt: fg_hint (CorridorKey per-frame rough FULL-FOREGROUND hint — no SAM mask tracking; main screen backdrop removed, reflections kept foreground)");
+            if (fgTrack) log("prompt: fg_hint (CorridorKey per-frame foreground hint + tracked reflection-protection mask; no full-foreground tracking)");
+            else log("prompt: fg_hint (CorridorKey per-frame foreground hint; no reflection mask)");
         } else if (noPrompt) {
-            log("prompt: none (CorridorKey green-screen mode — no SAM hints, no mask stage)");
-        } else {
+            log("prompt: none (CorridorKey green-screen mode - no SAM hints, no mask stage)");
+        }
+        if (!noPrompt) {
             bool allMasks = true;
             for (int f : seq.frames) if (!fileExists(maskPath(rj.jobDir, f))) { allMasks = false; break; }
 

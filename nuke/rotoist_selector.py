@@ -106,7 +106,13 @@ def suggest_hint_frames(cache, first, last, ref_frame, max_n=5):
 
 def is_foreground_hint(ho):
     src = str((ho or {}).get("source") or "").strip().lower()
-    return src.startswith("foreground") or str((ho or {}).get("label") or "").strip().lower() == "foreground"
+    if not (src.startswith("foreground") or str((ho or {}).get("label") or "").strip().lower() == "foreground"):
+        return False
+    # v2 foreground hint = chroma base + object-verified reflection-protection mask; legacy v1 seeds are invalidated
+    try:
+        return int((ho or {}).get("protection_version", 0) or 0) >= 2
+    except Exception:
+        return False
 
 
 def hint_warnings(ho, hint_frame=None, first=None, last=None, keying_range=None):
@@ -419,10 +425,14 @@ class SelectionSession:
                     ho = sel.get("hint_object") or None
                     mrel = str((ho or {}).get("mask_rel") or "analysis/selection/hint_subject.png").replace("\\", "/")
                     mf = os.path.join(self.cache, mrel).replace("\\", "/")
-                    if ho and os.path.isfile(mf):
+                    if ho and os.path.isfile(mf) and is_foreground_hint(ho):
                         self.hint_frame = int(ho.get("frame", self.ref_frame) or self.ref_frame)
                         self.hint_confirmed = bool(ho.get("confirmed", False))
                         self.hint_warnings = list(ho.get("warnings") or [])
+                        prel = str(ho.get("protect_rel") or "").replace("\\", "/")
+                        pfile = os.path.join(self.cache, prel).replace("\\", "/") if prel else ""
+                        if pfile and not os.path.isfile(pfile):
+                            prel, pfile = "", ""
                         self.hint_object = {"label": str(ho.get("label") or "subject"),
                                             "category": str(ho.get("category") or "object"),
                                             "detected_category": str(ho.get("detected_category") or ho.get("category") or "object"),
@@ -430,6 +440,8 @@ class SelectionSession:
                                             "confidence": float(ho.get("confidence") or 0.0),
                                             "metrics": ho.get("metrics") or {}, "mask_file": mf, "mask_rel": mrel,
                                             "source": str(ho.get("source") or "auto_hint"),
+                                            "protection_version": int(ho.get("protection_version", 0) or 0),
+                                            "protect_mask_file": pfile, "protect_mask_rel": prel,
                                             "frame": self.hint_frame, "confirmed": self.hint_confirmed,
                                             "warnings": list(self.hint_warnings),
                                             "prompt_point": ho.get("prompt_point"),
@@ -578,6 +590,10 @@ class SelectionSession:
         rec["frame"] = int(frame)
         rec["confirmed"] = False
         rec["source"] = source
+        rec["protection_version"] = int(cand.get("protection_version", 0) or 0)
+        for k in ("protect_mask_file", "protect_mask_rel", "protected_components"):
+            if cand.get(k) is not None:
+                rec[k] = cand.get(k)
         pp = rec.get("prompt_point")
         if not rec.get("prompt_points") and pp:
             try:
@@ -639,6 +655,11 @@ class SelectionSession:
             raise RuntimeError(str((resp or {}).get("error") or "foreground hint edit failed"))
         rec = self._set_hint_cand(resp, self.hint_frame, source="foreground_manual")
         if rec:
+            old = self.hint_object or {}
+            for k in ("protect_mask_file", "protect_mask_rel", "protected_components"):
+                if not rec.get(k) and old.get(k):
+                    rec[k] = old.get(k)
+            rec["protection_version"] = 2
             rec["warnings"] = list(self.hint_warnings)
         return rec
 
@@ -925,6 +946,16 @@ class SelectionSession:
                     if os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dst)):
                         shutil.copyfile(src, dst)
                 confirmed = bool(self.hint_confirmed)
+                protect_rel = ""
+                pfile = str(self.hint_object.get("protect_mask_file") or "")
+                if pfile and os.path.isfile(pfile):
+                    pdst = os.path.join(self.selection_dir, "hint_subject_protect.png").replace("\\", "/")
+                    same = os.path.normcase(os.path.abspath(pfile)) == os.path.normcase(os.path.abspath(pdst))
+                    if save_masks and not same:
+                        os.makedirs(self.selection_dir, exist_ok=True)
+                        shutil.copyfile(pfile, pdst)
+                    if save_masks or same:
+                        protect_rel = "analysis/selection/hint_subject_protect.png"
                 out["hint_object"] = {
                     "label": str(self.hint_object.get("label") or "subject"),
                     "category": str(self.hint_object.get("category") or "object"),
@@ -934,6 +965,8 @@ class SelectionSession:
                     "metrics": self.hint_object.get("metrics") or {},
                     "mask_rel": mask_rel,
                     "source": str(self.hint_object.get("source") or "auto_hint"),
+                    "protection_version": int(self.hint_object.get("protection_version", 0) or 0),
+                    "protect_rel": protect_rel,
                     "frame": int(self.hint_object.get("frame", self.hint_frame)),
                     "confirmed": confirmed,
                     "warnings": list(self.hint_warnings or self.hint_object.get("warnings") or []),

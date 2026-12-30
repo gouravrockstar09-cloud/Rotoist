@@ -130,12 +130,32 @@ def main():
         r = h.call({"cmd": "foreground_hint", "grid": 2, "max": 2})
         fm2 = r.get("metrics") or {}
         mask_arr = np.asarray(Image.open(r.get("mask_file", "")).convert("L")) if os.path.isfile(r.get("mask_file", "")) else None
-        door_fg = bool(mask_arr is not None and mask_arr[160, 50] > 127)
-        screen_bg = bool(mask_arr is not None and mask_arr[10, 620] < 128)
-        check("A4d foreground_hint protects foreground against screen-colour reflections (blue reflection inside door stays foreground; backdrop stays screen)",
-              r.get("ok") and door_fg and screen_bg and float(fm2.get("reflection_fixed_frac", 0.0)) > 0.005
-              and 0.15 < float(fm2.get("area_frac", 0.0)) < 0.7,
-              "door_fg=%s bg=%s area=%.3f refl_fixed=%.4f" % (door_fg, screen_bg, float(fm2.get("area_frac", 0.0)), float(fm2.get("reflection_fixed_frac", 0.0))))
+        base_ok = bool(r.get("ok") and mask_arr is not None and mask_arr[160, 50] < 128 and mask_arr[10, 620] < 128
+                       and 0.4 < float(fm2.get("area_frac", 0.0)) < 0.7)
+        # object-aware reflection protection: reflection on foreground door is protected by a foreground-object
+        # proposal; the main backdrop is never protected; a real screen gap with no foreground-object evidence stays
+        # background. Call the internal mask builder directly with explicit SAM masks (deterministic, no SAM run).
+        sys.path.insert(0, str(ROOT / "engine"))
+        import rotoist_analysis as RA
+        gap_rgb = np.zeros((360, 640, 3), np.uint8)
+        gap_rgb[:, :] = (25, 90, 220)                              # blue screen backdrop
+        gap_rgb[:, :260] = (120, 82, 50)                           # foreground door
+        gap_rgb[100:220, :100] = (25, 90, 220)                     # blue-screen reflection on the door
+        gap_rgb[280:300, 260:] = (120, 82, 50)                     # foreground bar across the screen
+        door_mask = np.zeros((360, 640), dtype=bool)
+        door_mask[:, :261] = True
+        screen_prop = np.zeros((360, 640), dtype=bool)
+        screen_prop[:300, :] = True                                # mixed proposal covering backdrop+door (must not protect backdrop)
+        fg3, protect3, meta3 = RA._foreground_hint_mask(gap_rgb, [door_mask, screen_prop])
+        refl_fg = bool(fg3[160, 50])                               # reflection on door stays foreground
+        backdrop_bg = bool(not fg3[10, 620])                       # main backdrop stays screen
+        gap_bg = bool(not fg3[330, 400])                           # real screen gap below bar stays screen
+        check("A4d foreground_hint protects object-verified reflections, never the main backdrop or unverified screen gaps",
+              base_ok and refl_fg and backdrop_bg and gap_bg and 0.005 < float(meta3.get("reflection_fixed_frac", 0.0)) < 0.2
+              and 0.40 < float(fg3.mean()) < 0.65 and bool(protect3.any()),
+              "base_ok=%s refl_fg=%s backdrop_bg=%s gap_bg=%s area=%.3f refl_fixed=%.4f protect=%.3f" % (
+                  base_ok, refl_fg, backdrop_bg, gap_bg, float(fg3.mean()),
+                  float(meta3.get("reflection_fixed_frac", 0.0)), float(protect3.mean())))
         fg_base = float(fm2.get("area_frac", 0.0))
         r = h.call({"cmd": "foreground_edit", "base_mask_file": r.get("mask_file"), "box": [0.49, 0.2, 0.82, 0.96], "mode": "remove", "tag": "fg_test"})
         fg_rem = float((r.get("metrics") or {}).get("area_frac", fg_base))

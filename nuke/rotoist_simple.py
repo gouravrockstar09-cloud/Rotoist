@@ -288,7 +288,13 @@ def _save_keying_range(cache, data):
 
 def _is_foreground_hint(ho):
     src = str((ho or {}).get("source") or "").strip().lower()
-    return src.startswith("foreground") or str((ho or {}).get("label") or "").strip().lower() == "foreground"
+    if not (src.startswith("foreground") or str((ho or {}).get("label") or "").strip().lower() == "foreground"):
+        return False
+    # v2 = chroma base foreground + object-verified reflection protection mask (v1 marked all smaller screen comps foreground)
+    try:
+        return int((ho or {}).get("protection_version", 0) or 0) >= 2
+    except Exception:
+        return False
 
 
 def _subject_hint_ready(cache, selection):
@@ -346,11 +352,25 @@ def _ensure_subject_hint(node, cache, selection, first, last, ref_frame):
         shutil.copyfile(ho["mask_file"], dst)
     except Exception:
         return selection, False
+    protect_rel = ""
+    psrc = str(ho.get("protect_mask_file") or "")
+    if psrc and os.path.isfile(psrc):
+        pdst_rel = "analysis/selection/hint_subject_protect.png"
+        pdst = cache + "/" + pdst_rel
+        try:
+            os.makedirs(os.path.dirname(pdst), exist_ok=True)
+            if os.path.normcase(os.path.abspath(psrc)) != os.path.normcase(os.path.abspath(pdst)):
+                shutil.copyfile(psrc, pdst)
+            protect_rel = pdst_rel
+        except Exception:
+            protect_rel = ""
     hint_obj = {"label": str(ho.get("label") or "foreground"), "category": str(ho.get("category") or "foreground"),
                 "confidence": float(ho.get("confidence") or 1.0), "metrics": ho.get("metrics") or {},
                 "detected_category": str(ho.get("detected_category") or ho.get("category") or "foreground"),
                 "detected_label": str(ho.get("detected_label") or ho.get("label") or "foreground"),
                 "mask_rel": dst_rel, "source": str(ho.get("source") or "foreground_hint"),
+                "protection_version": int(ho.get("protection_version", 2) or 2),
+                "protect_rel": protect_rel,
                 "frame": int(ref_frame), "confirmed": True}
     try:
         hint_obj["warnings"] = rotoist_selector.hint_warnings(hint_obj, int(ref_frame), int(first), int(last))
@@ -1731,7 +1751,13 @@ def _configure_engine(node, cache, plan, obj, first, last, ref_frame, pipeline=N
             mask_abs = cache + "/" + str(obj.get("mask_rel", "")).lstrip("/")
             if not os.path.isfile(mask_abs):
                 raise RuntimeError("Subject hint preview mask missing: %s (press Run Rotoist again or re-open Select objects.)" % mask_abs)
+            prel = str(obj.get("hint_protect_rel") or "").replace("\\", "/").lstrip("/")
+            protect_abs = (cache + "/" + prel) if prel else ""
+            if protect_abs and not os.path.isfile(protect_abs):
+                protect_abs = ""
             _set_eng(eng, "Prompt", "Foreground hint (CK)")
+            _set_eng(eng, "Mask_file", protect_abs)
+            _set_eng(eng, "Track", bool(protect_abs))
             _set_eng(eng, "Refiner_mode", "CorridorKey")
             _set_eng(eng, "Hint_quality", float(p.get("hint_quality", 0.60)))
             _set_eng(eng, "Carry_hint", bool(p.get("carry_hint", True)))

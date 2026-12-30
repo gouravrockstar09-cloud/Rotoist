@@ -194,7 +194,8 @@ def main():
         s4.hint_object = {"label": "foreground", "category": "foreground", "detected_label": "foreground", "confidence": 1.0,
                           "metrics": {"area_frac": 0.85, "bbox": [0.0, 0.0, 1.0, 1.0], "border_touch": 0.8,
                                       "foreground_frac": 0.85, "screen_frac": 0.15, "reflection_fixed_frac": 0.04},
-                          "mask_file": str(PLATE), "mask_rel": "analysis/selection/hint_subject.png", "source": "foreground_hint"}
+                          "mask_file": str(PLATE), "mask_rel": "analysis/selection/hint_subject.png", "source": "foreground_hint",
+                          "protection_version": 2}
         s4.hint_warnings = []
         pl4, sel4 = s4.build_plan("Best")
         unsaved_ok = (sel4["reference_frame"] == 5 and sel4["hint_object"]["frame"] == 7
@@ -237,7 +238,7 @@ def main():
                           "metrics": {"area_frac": 0.85, "bbox": [0.0, 0.0, 1.0, 1.0], "border_touch": 0.8,
                                       "foreground_frac": 0.85, "screen_frac": 0.15, "reflection_fixed_frac": 0.04},
                           "mask_file": str(dst_mask).replace("\\", "/"), "mask_rel": "analysis/selection/hint_subject.png",
-                          "source": "foreground_hint", "frame": 7, "confirmed": True}
+                          "source": "foreground_hint", "protection_version": 2, "frame": 7, "confirmed": True}
         s6.hint_warnings = []
         pl6, _ = s6.build_plan("Best")
         saved6 = s6.save(plan=pl6, quality_label="Best")
@@ -255,11 +256,11 @@ def main():
     finally:
         s6.close()
     # foreground-hint warnings are about degenerate full-foreground masks, not object-size/border/body-part heuristics
-    wf_ok = RS.hint_warnings({"source": "foreground_hint", "label": "foreground",
+    wf_ok = RS.hint_warnings({"source": "foreground_hint", "label": "foreground", "protection_version": 2,
                               "metrics": {"area_frac": 0.85, "screen_frac": 0.15, "border_touch": 0.85}}, 7, 0, 9)
-    wf_small = RS.hint_warnings({"source": "foreground_hint", "label": "foreground",
+    wf_small = RS.hint_warnings({"source": "foreground_hint", "label": "foreground", "protection_version": 2,
                                  "metrics": {"area_frac": 0.01, "screen_frac": 0.99}}, 7, 0, 9)
-    wf_full = RS.hint_warnings({"source": "foreground_hint", "label": "foreground",
+    wf_full = RS.hint_warnings({"source": "foreground_hint", "label": "foreground", "protection_version": 2,
                                 "metrics": {"area_frac": 0.995, "screen_frac": 0.0}}, 7, 0, 9)
     check("B19 foreground hint warnings: normal full-foreground mask is clean (no border/area false alarm); degenerate tiny/whole-frame masks warn",
           not wf_ok and any("almost nothing" in w.lower() for w in wf_small)

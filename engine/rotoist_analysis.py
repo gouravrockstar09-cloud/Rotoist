@@ -640,23 +640,23 @@ def _label_components_map(mask_bool):
 
 
 def _foreground_hint_mask(rgb_u8, sam_masks=None):
-    """Rough full-foreground hint for chroma keying: everything that is not the blue/green backdrop.
+    """Rough full-foreground hint for keying: chroma screen foreground + object-verified reflections.
 
-    Uses the same screen-colour detector as the chroma hint (so it agrees on the key/screen colour), but treats the
-    screen colour as a *foreground object mask* first:
-      * keeps only the main backdrop component(s) as screen (smaller screen-coloured components such as a blue-screen
-        reflection on a door are restored to foreground);
-      * unions object-like SAM proposals that are not mostly backdrop, protecting screen-coloured reflections inside
-        real foreground objects (door, character, props).
-    Returns (foreground_bool_fullres, meta dict).
+    Base foreground = the same per-frame chroma screen foreground used by the chroma hint (all coherent screen-coloured
+    components are background). A screen-coloured component is added back to foreground ONLY when it lies inside /
+    overlaps a foreground object mask (SAM proposal that is not itself mostly screen) - e.g. a blue-screen reflection
+    on a door panel. Smaller screen-coloured components with no foreground-object evidence stay background/screen.
+    Returns (foreground_bool_fullres, protect_bool_fullres, meta dict).
     """
     h, w = rgb_u8.shape[:2]
     info = _detect_green_screen(rgb_u8)
+    empty = np.zeros((h, w), dtype=bool)
     if not info.get("green_screen"):
-        return np.ones((h, w), dtype=bool), {
+        return np.ones((h, w), dtype=bool), empty, {
             "foreground_frac": 1.0, "screen_frac": 0.0, "chroma_foreground_frac": 1.0,
             "reflection_fixed_frac": 0.0, "sam_protected_frac": 0.0, "profile": "none",
-            "screen_key": None, "components": 0, "screen_components": 0,
+            "screen_key": None, "components": 0, "screen_components": 0, "sam_masks_used": 0,
+            "protected_components": 0,
         }
     sc = min(1.0, 640.0 / float(max(h, w)))
     if sc < 0.999:
@@ -704,14 +704,13 @@ def _foreground_hint_mask(rgb_u8, sam_masks=None):
     mc = np.asarray(mi) > 127
     lab, comps = _label_components_map(mc)
     if not comps:
-        return np.ones((h, w), dtype=bool), {
+        return np.ones((h, w), dtype=bool), empty, {
             "foreground_frac": 1.0, "screen_frac": 0.0, "chroma_foreground_frac": 1.0,
             "reflection_fixed_frac": 0.0, "sam_protected_frac": 0.0, "profile": info.get("profile") or "general",
-            "screen_key": kind, "components": 0, "screen_components": 0,
+            "screen_key": kind, "components": 0, "screen_components": 0, "sam_masks_used": 0,
+            "protected_components": 0,
         }
-    largest = max(int(c["area"]) for c in comps)
     keep_chroma = [False] * len(comps)
-    keep_backdrop = [False] * len(comps)
     for idx, c in enumerate(comps):
         area = int(c["area"])
         touch = bool(c["touch"])
@@ -720,47 +719,79 @@ def _foreground_hint_mask(rgb_u8, sam_masks=None):
         else:
             chroma_cond = touch or (area >= 0.08 * vcount)
         keep_chroma[idx] = bool(chroma_cond)
-        # true backdrop components are substantial relative to the main screen region; small/medium screen-coloured
-        # patches sitting on foreground objects (reflections) are left out and therefore stay foreground.
-        keep_backdrop[idx] = bool(area >= max(1, int(0.30 * largest)) and (touch or area >= 0.05 * max(1, vcount)))
-    if not any(keep_backdrop):
-        best_i = max(range(len(comps)), key=lambda i: comps[i]["area"])
-        keep_backdrop[best_i] = True
-    chroma_screen_prev = (lab >= 0) & np.array(keep_chroma + [False], dtype=bool)[np.maximum(lab, 0)]
-    backdrop_prev = (lab >= 0) & np.array(keep_backdrop + [False], dtype=bool)[np.maximum(lab, 0)]
+    keep_arr = np.array(keep_chroma, dtype=bool)
+    chroma_screen_prev = (lab >= 0) & keep_arr[np.maximum(lab, 0)]
     chroma_screen_full = _resize_bilinear(chroma_screen_prev.astype(np.float32), w, h) > 0.5
-    backdrop_full = _resize_bilinear(backdrop_prev.astype(np.float32), w, h) > 0.5
-    fg = ~backdrop_full
-    sam_protected = np.zeros_like(fg)
+    base_fg = ~chroma_screen_full
+    # foreground objects from SAM proposals: any proposal that is not mostly screen colour (screen-region proposals
+    # such as cand_02 in the real shot are 95-100% screen and excluded here).
+    largest_idx = max(range(len(comps)), key=lambda i: int(comps[i]["area"]))
+    largest_area = int(comps[largest_idx]["area"])
+    fg_obj_prev = np.zeros((hh, ww), dtype=bool)
+    fg_props = []
     used_sam = 0
     for m in (sam_masks or []):
-        if m is None or getattr(m, "shape", None) != fg.shape:
+        if m is None or getattr(m, "shape", None) != (h, w):
             continue
-        area = int(m.sum())
-        if area <= 0:
+        if int(m.sum()) <= 0:
             continue
-        overlap = float((m & backdrop_full).sum()) / float(area)
-        # an object mask that is mostly the screen backdrop is the background itself -> skip it; objects that only
-        # overlap the backdrop slightly (blue reflections on door/clothing) are unioned into foreground.
-        if overlap <= 0.45:
-            added = m & ~fg
-            fg |= m
-            sam_protected |= added
+        mp = np.asarray(Image.fromarray((m.astype(np.uint8) * 255)).resize((ww, hh), Image.NEAREST)) > 127
+        area_p = int(mp.sum())
+        if area_p < max(8, int(0.0005 * ww * hh)):
+            continue
+        overlap = float((mp & chroma_screen_prev).sum()) / float(area_p)
+        if overlap < 0.85:
+            fg_obj_prev |= mp
+            fg_props.append((mp, float(area_p) / float(ww * hh)))
             used_sam += 1
-    raw_chroma_fg = ~chroma_screen_full
+    # Never protect the largest screen component (main backdrop). Smaller screen-coloured components are protected
+    # only when a foreground-object SAM proposal actually overlaps them (e.g. a reflection on a door); real screen
+    # seen through gaps (no foreground-object evidence) stays background.
+    protected_prev = np.zeros((hh, ww), dtype=bool)
+    protect_obj_prev = np.zeros((hh, ww), dtype=bool)
+    protected_comps = 0
+    object_added = False
+    if used_sam and fg_obj_prev.any():
+        for idx in range(len(comps)):
+            if idx == largest_idx or not keep_chroma[idx]:
+                continue
+            if int(comps[idx]["area"]) > 0.5 * largest_area:
+                continue
+            cm = (lab == idx) & chroma_screen_prev
+            area_c = int(cm.sum())
+            if area_c <= 0:
+                continue
+            cov = float((cm & fg_obj_prev).sum()) / float(area_c)
+            if cov >= 0.25:
+                protected_prev |= cm
+                protected_comps += 1
+                # track the covering foreground object (small proposals only) plus the protected component pixels
+                # so the engine hint covers the whole reflection region when the object mask has a hole in it.
+                for mp, ap in fg_props:
+                    if ap <= 0.20 and float((cm & mp).sum()) / float(area_c) >= 0.25:
+                        protect_obj_prev |= mp
+                        object_added = True
+                protect_obj_prev |= cm
+    protected_full = _resize_bilinear(protected_prev.astype(np.float32), w, h) > 0.5
+    protect_full = _resize_bilinear(protect_obj_prev.astype(np.float32), w, h) > 0.5
+    protect_kind = "object" if object_added else ("component" if protected_comps else "none")
+    fg = base_fg | protected_full
     meta = {
         "foreground_frac": round(float(fg.mean()), 5),
         "screen_frac": round(float(1.0 - fg.mean()), 5),
-        "chroma_foreground_frac": round(float(raw_chroma_fg.mean()), 5),
-        "reflection_fixed_frac": round(float(np.logical_and(fg, ~raw_chroma_fg).mean()), 5),
-        "sam_protected_frac": round(float(sam_protected.mean()), 5),
+        "chroma_foreground_frac": round(float(base_fg.mean()), 5),
+        "reflection_fixed_frac": round(float(protected_full.mean()), 5),
+        "sam_protected_frac": round(float(protected_full.mean()), 5),
+        "protect_mask_frac": round(float(protect_full.mean()), 5),
+        "protect_kind": protect_kind,
         "profile": str(info.get("profile") or "general"),
         "screen_key": kind,
         "components": len(comps),
-        "screen_components": int(sum(1 for x in keep_backdrop if x)),
+        "screen_components": int(sum(1 for x in keep_chroma if x)),
         "sam_masks_used": int(used_sam),
+        "protected_components": int(protected_comps),
     }
-    return fg, meta
+    return fg, protect_full, meta
 
 
 # ---------------------------------------------------------------- helper state
@@ -1133,17 +1164,31 @@ class Analysis:
         return rec
 
     def foreground_hint(self, grid=5, max_n=12):
-        """Build a preview of the per-frame rough FULL-FOREGROUND keying hint (same detector as the engine stage)."""
+        """Build the seed-frame preview of the rough foreground hint + reflection-protection mask.
+
+        Uses SAM proposals to verify which screen-coloured components are reflections on foreground objects; the engine
+        tracks the saved protection mask across frames and unions it with the per-frame chroma foreground hint."""
         if self.feats is None:
             raise RuntimeError("analysis helper has no image loaded (call init first)")
         t0 = time.time()
-        fg, meta = _foreground_hint_mask(self.rgb_u8, None)
+        raw, _npts = self._proposal_masks(grid, max_n)
+        fg, protect, meta = _foreground_hint_mask(self.rgb_u8, [r["mask"] for r in raw])
         self.foreground_mask = fg
         rel = "foreground_hint.png"
         abs_path = os.path.join(self.out_dir, rel)
         self._save_mask(fg, abs_path)
+        protect_file = ""
+        protect_rel = ""
+        if bool(protect.any()):
+            protect_rel = "foreground_protect.png"
+            pf = os.path.join(self.out_dir, protect_rel)
+            self._save_mask(protect, pf)
+            protect_file = pf.replace("\\", "/")
         rec = self._foreground_record(fg, abs_path, rel, meta, source="foreground_hint",
-                                      extra={"sam_proposals": 0, "elapsed_ms": round((time.time() - t0) * 1000.0, 1)})
+                                      extra={"sam_proposals": len(raw), "elapsed_ms": round((time.time() - t0) * 1000.0, 1),
+                                             "protect_mask_file": protect_file, "protect_mask_rel": protect_rel,
+                                             "protected_components": int(meta.get("protected_components", 0)),
+                                             "protection_version": 2})
         rec.update({"ok": True, "mask_file": abs_path.replace("\\", "/"), "mask_rel": rel})
         return rec
 
@@ -1214,7 +1259,7 @@ class Analysis:
         self.foreground_mask = out
         meta = {"foreground_frac": float(out.mean()), "screen_frac": float(1.0 - out.mean())}
         rec = self._foreground_record(out, abs_path, rel, meta, source="foreground_manual",
-                                      extra={"edited": True, "edit_mode": mode})
+                                      extra={"edited": True, "edit_mode": mode, "protection_version": 2})
         rec.update({"ok": True, "alternatives": [], "mask_file": abs_path.replace("\\", "/"), "mask_rel": rel,
                     "elapsed_ms": round((time.time() - t0) * 1000.0, 1)})
         return rec

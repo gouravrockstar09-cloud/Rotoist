@@ -377,7 +377,8 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
             p["refiner"] = "corridorkey"
             p["hint"] = "chroma"
             p["hint_quality"] = 0.60
-            p["carry_hint"] = True
+            # per-frame hints are authoritative: no carried model-hint feedback (it drifts / punches reflection holes)
+            p["carry_hint"] = False
             reason = "chroma screen keying → CorridorKey with automated chroma hint (rough foreground hint per frame)"
         elif hint == "subject":
             ho = gs.get("hint_object") or selection.get("hint_object") or {}
@@ -389,7 +390,8 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
             p["hint"] = "subject"
             p["refiner"] = "corridorkey"
             p["hint_quality"] = 0.60
-            p["carry_hint"] = True
+            # per-frame hints are authoritative: no carried model-hint feedback (it drifts / punches reflection holes)
+            p["carry_hint"] = False
             reason = "chroma screen keying → CorridorKey with per-frame rough full-foreground hint (reflections kept foreground)"
         else:
             p, reason = _decide_object({"label": gs.get("key", "green_screen"), "category": "green_screen"}, q, ck_available, frame_count)
@@ -420,6 +422,7 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
                 except Exception:
                     pass
             obj_plan["hint_confirmed"] = bool(ho.get("confirmed", False))
+            obj_plan["hint_protect_rel"] = str(ho.get("protect_rel") or "").replace("\\", "/")
         out_plan = {
             "ok": True, "version": VERSION, "quality": q, "quality_label": QUALITY_LABELS[q],
             "outputs": {"combined": True, "separate": False}, "frame_count": int(frame_count),
@@ -436,6 +439,7 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
                 except Exception:
                     pass
             out_plan["hint_confirmed"] = bool(ho.get("confirmed", False))
+            out_plan["hint_protect_rel"] = str(ho.get("protect_rel") or "").replace("\\", "/")
         return out_plan
 
     objs = list(selection.get("objects") or [])

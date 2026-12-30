@@ -79,6 +79,7 @@ static void usage() {
         "                                 per-frame blue/green chroma screen scan + suggested keying range (JSON);\n"
         "                                 --hint-out writes the auto-chroma foreground hint frames (EXR/PNG)\n"
         "                                 --foreground-hint-out writes per-frame rough full-foreground keying hints (EXR/PNG)\n"
+        "                                 --foreground-protect-mask <pattern> unions a tracked reflection-protection mask\n"
         "  pack-aov --output <pattern> --first N --last N --layer <name>=<matte pattern> [--layer ...] [--bits 16|32]\n"
         "                                 merge matte sequences into one multi-layer EXR AOV bundle (RGBA per layer)\n"
         "  tokenize \"text\" ...            print CLIP-BPE token ids (context 32) - debug/parity\n"
@@ -259,6 +260,7 @@ static int cmdScanChroma(const std::map<std::string, std::vector<std::string>>& 
     const int step = std::max(1, opti(o, "step", 1));
     const std::string hintOut = opt1(o, "hint-out", "");
     const std::string fgHintOut = opt1(o, "foreground-hint-out", "");
+    const std::string fgProtect = opt1(o, "foreground-protect-mask", "");
     Sequence seq = resolveSequence(seqArg, first, last, step);
     if (seq.frames.empty()) throw std::runtime_error("scan-chroma: no frames found for " + seqArg);
     struct Row { int f; ChromaInfo ci; };
@@ -269,8 +271,16 @@ static int cmdScanChroma(const std::map<std::string, std::vector<std::string>>& 
         ImageF img = readImage(framePath(seq, f), ReadOptions{});
         ChromaInfo ci;
         if (!fgHintOut.empty()) {
-            std::vector<float> hint;
-            ci = buildForegroundHint(img.rgb.data(), img.w, img.h, hint);
+            std::vector<float> hint, protect;
+            if (!fgProtect.empty()) {
+                const std::string pp = formatOutPath(fgProtect, f);
+                if (std::filesystem::exists(pp)) {
+                    int pw = 0, ph = 0;
+                    protect = readGrayRaw(pp, &pw, &ph);
+                    if (pw != img.w || ph != img.h) protect.clear();
+                }
+            }
+            ci = buildForegroundHint(img.rgb.data(), img.w, img.h, hint, protect.empty() ? nullptr : &protect);
             const std::string hp = formatOutPath(fgHintOut, f);
             const auto parent = std::filesystem::path(hp).parent_path();
             if (!parent.empty()) std::filesystem::create_directories(parent);
