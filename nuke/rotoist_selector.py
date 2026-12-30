@@ -1355,6 +1355,17 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             self.lbl_hint_frame = QtWidgets.QLabel("Seed frame: -")
             self.lbl_hint_frame.setWordWrap(True)
             hfl.addWidget(self.lbl_hint_frame)
+            hfrow = QtWidgets.QHBoxLayout()
+            hfrow.addWidget(QtWidgets.QLabel("Analyze hint frame:"))
+            self.hint_frame_spin = QtWidgets.QSpinBox()
+            self.hint_frame_spin.setRange(int(session.first), int(session.last))
+            self.hint_frame_spin.setValue(int(session.ref_frame if session.ref_frame else session.first))
+            hfrow.addWidget(self.hint_frame_spin)
+            self.btn_hint_analyze = QtWidgets.QPushButton("Analyze frame")
+            self.btn_hint_analyze.setToolTip("Analyze this keyed frame with SAM for a subject hint seed (does not change the selection reference frame).")
+            hfrow.addWidget(self.btn_hint_analyze)
+            hfrow.addStretch(1)
+            hfl.addLayout(hfrow)
             self.hint_frame_list = QtWidgets.QListWidget()
             self.hint_frame_list.setMaximumHeight(96)
             self.hint_frame_list.setToolTip("Suggested frames in the keyed span (ranked by visible screen coverage). "
@@ -1503,6 +1514,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             self.btn_hint_subject.clicked.connect(lambda: self._pick_hint("subject"))
             self.btn_hint_pick.clicked.connect(self._next_hint_candidate)
             self.hint_frame_list.currentRowChanged.connect(self._hint_frame_selected)
+            self.btn_hint_analyze.clicked.connect(lambda: self._analyze_hint_frame(int(self.hint_frame_spin.value())))
             self.chk_combined.toggled.connect(self._combined_toggled)
             self.chk_separate.toggled.connect(self._separate_toggled)
             self.obj_table.itemChanged.connect(self._obj_item_changed)
@@ -1838,6 +1850,9 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
                 self.lbl_hint_warn.setText("")
                 self.lbl_hint_warn.setVisible(False)
             try:
+                self.hint_frame_spin.blockSignals(True)
+                self.hint_frame_spin.setValue(int(ho.get("frame", session.hint_frame)) if ho else int(session.hint_frame))
+                self.hint_frame_spin.blockSignals(False)
                 self.hint_frame_list.blockSignals(True)
                 seed_f = int(ho.get("frame", session.hint_frame)) if ho else -1
                 for i in range(self.hint_frame_list.count()):
@@ -1857,6 +1872,15 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
                 return
             try:
                 frame = int(it.data(Qt.UserRole))
+            except Exception:
+                return
+            self._analyze_hint_frame(frame)
+
+        def _analyze_hint_frame(self, frame):
+            if self._busy or not session.use_green_screen or session.hint_mode != "subject":
+                return
+            try:
+                frame = max(int(session.first), min(int(session.last), int(frame)))
             except Exception:
                 return
             ho = self._busy_run(lambda: session.analyze_hint_frame(frame, on_render_reference), "Analyzing subject hint on frame %d (SAM)..." % frame)
