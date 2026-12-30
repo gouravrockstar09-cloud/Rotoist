@@ -34,13 +34,13 @@ def check(name, ok, detail=""):
     log(("  [PASS] " if ok else "  [FAIL] ") + name + (" - " + detail if detail else ""))
 
 
-def make_session(cache, image, existing=None, first=0, last=1, render_cb=None, ref_frame=None):
+def make_session(cache, image, existing=None, first=0, last=1, render_cb=None, ref_frame=None, render_hint_cb=None):
     return RS.SelectionSession(
         cache=str(cache), analysis_dir=str(Path(cache) / "analysis"), image_path=str(image),
         models_dir=str(ROOT / "models"), python_exe=sys.executable, helper_script=str(ROOT / "engine" / "rotoist_analysis.py"),
         ref_frame=(first if ref_frame is None else int(ref_frame)), first=first, last=last, frame_count=max(1, last - first + 1), ck_available=True,
         existing_selection=existing, log_path=str(Path(cache) / "logs" / "analysis_stderr.log"),
-        nuke_dir=r"C:/Program Files/Nuke17.1v2", render_reference=render_cb)
+        nuke_dir=r"C:/Program Files/Nuke17.1v2", render_reference=render_cb, render_hint_reference=render_hint_cb)
 
 
 def main():
@@ -214,6 +214,39 @@ def main():
               "unsaved=%s saved=%s reload=%s" % (unsaved_ok, saved4.get("hint_object"), reload_ok))
     finally:
         s4.close()
+    # re-saving a loaded subject hint whose mask_file already is selection/hint_subject.png must not copy onto itself;
+    # hint-frame preview rendering must use the dedicated hint renderer and keep the main reference image separate
+    hr2 = OUT / "hint_save_reuse"
+    seldir2 = hr2 / "analysis" / "selection"
+    seldir2.mkdir(parents=True, exist_ok=True)
+    dst_mask = seldir2 / "hint_subject.png"
+    shutil.copyfile(str(PLATE), str(dst_mask))
+    s6 = make_session(hr2, PLATE, first=0, last=9, ref_frame=5,
+                      render_cb=lambda f: str(PLATE), render_hint_cb=lambda f: str(PLATE1))
+    try:
+        s6.set_green_screen(True)
+        s6.set_hint_mode("subject")
+        s6.hint_frame = 7
+        s6.hint_object = {"label": "loaded hint", "category": "character", "detected_label": "character", "confidence": 0.8,
+                          "metrics": {"area_frac": 0.2, "bbox": [0.3, 0.1, 0.7, 0.9], "border_touch": 0.05},
+                          "mask_file": str(dst_mask).replace("\\", "/"), "mask_rel": "analysis/selection/hint_subject.png",
+                          "source": "auto_hint", "frame": 7, "confirmed": True}
+        s6.hint_warnings = []
+        pl6, _ = s6.build_plan("Best")
+        saved6 = s6.save(plan=pl6, quality_label="Best")
+        s6.hint_confirmed = True
+        pl6b, _ = s6.build_plan("Best")
+        saved6b = s6.save(plan=pl6b, quality_label="Best")     # loaded mask_file == destination: must not raise SameFileError
+        preview = s6.ensure_hint_preview()
+        check("B18 re-saving a loaded subject hint is idempotent (mask copy skipped when src == dst) and ensures a distinct hint preview path",
+              dst_mask.is_file() and dst_mask.stat().st_size == PLATE.stat().st_size
+              and saved6["hint_object"]["confirmed"] is True and saved6b["hint_object"]["frame"] == 7
+              and saved6b["hint_object"]["confirmed"] is True
+              and os.path.normcase(preview).endswith("plate.000001.png".lower())
+              and os.path.normcase(s6.image_path) != os.path.normcase(s6.hint_preview_path),
+              "preview=%s main=%s" % (preview, s6.image_path))
+    finally:
+        s6.close()
     fails = [c for c in checks if not c[1]]
     RES.write_text(("PASS" if not fails else "FAIL") + "\n" + "\n".join(
         ("PASS " if ok else "FAIL ") + n + " - " + d for n, ok, d in checks) + "\n", encoding="utf-8")

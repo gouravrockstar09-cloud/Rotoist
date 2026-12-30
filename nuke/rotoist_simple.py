@@ -610,8 +610,28 @@ def _json_knob(node, name, default=None):
 def _set_json_knob(node, name, obj):
     try:
         node[name].setValue(json.dumps(obj) if obj is not None else "")
+        return True
+    except Exception as exc:
+        try:
+            nuke.tprint("[Rotoist] warning: could not write %s knob: %s" % (name, exc))
+        except Exception:
+            pass
+        return False
+
+
+def _read_selection_file(cache):
+    """Load the Selector-persisted selection.json if present (used as a fallback when node knobs are stale)."""
+    if not cache:
+        return None
+    p = os.path.join(str(cache), "analysis", "selection", "selection.json")
+    try:
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else None
     except Exception:
         pass
+    return None
 
 
 def _ensure_dirs(cache):
@@ -949,7 +969,9 @@ def _cache_sharers(node, cache):
 
 
 # ---------------------------------------------------------------- render helpers
-def render_reference(node, frame):
+def render_reference(node, frame, dest=None):
+    """Render one reference frame to PNG. With dest, write to that exact path (per-frame previews / hint seeds)
+    so candidate frames never overwrite the main analysis/reference.png used by the selection."""
     cache = _cache_dir(node)
     if not cache:
         raise RuntimeError("Set a cache folder first.")
@@ -959,6 +981,20 @@ def render_reference(node, frame):
     wr = _inner(node, "Write_ref")
     if wr is None:
         raise RuntimeError("Rotoist node is missing its internal Write_ref node (recreate the node).")
+    dest_path = str(dest).replace("\\", "/") if dest else ""
+    orig_file = None
+    if dest_path:
+        try:
+            orig_file = str(wr["file"].value())
+        except Exception:
+            orig_file = None
+        try:
+            d = os.path.dirname(dest_path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            wr["file"].setValue(dest_path)
+        except Exception as exc:
+            raise RuntimeError("Could not set the reference render path: %s" % exc)
     proxy_was_on = _proxy_state()
     if proxy_was_on:
         _set_proxy(False)
@@ -970,12 +1006,24 @@ def render_reference(node, frame):
             node["rendering_ref"].setValue(0)
         except Exception:
             pass
+        if dest_path and orig_file is not None:
+            try:
+                wr["file"].setValue(orig_file)
+            except Exception:
+                pass
         if proxy_was_on:
             _set_proxy(True)
-    png = cache + "/analysis/reference.png"
+    png = dest_path or (cache + "/analysis/reference.png")
     if not os.path.isfile(png):
         raise RuntimeError("Reference frame render did not produce %s" % png)
     return png
+
+
+def _render_hint_frame(node, cache, frame):
+    """Render a subject-hint candidate seed frame to its own PNG (never overwrites analysis/reference.png)."""
+    frame = int(frame)
+    dest = cache + "/analysis/hint_frames/hint_%06d.png" % frame
+    return render_reference(node, frame, dest=dest)
 
 
 def _render_plate(node, first, last):
@@ -1538,13 +1586,16 @@ def select_objects(node):
         from PySide6 import QtWidgets, QtCore
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         QtWidgets.QApplication.processEvents()
+        def _render_hint_ref(frame):
+            return _render_hint_frame(node, cache, frame)
         try:
             session = rotoist_selector.SelectionSession(
                 cache=cache, analysis_dir=cache + "/analysis", image_path=png, models_dir=_models_dir(),
                 python_exe=py, helper_script=helper, ref_frame=ref_frame, first=first, last=last,
                 frame_count=max(1, last - first + 1), ck_available=_ck_available(), existing_selection=existing,
                 log_path=cache + "/logs/analysis_stderr.log", nuke_dir=_nuke_dir(),
-                render_reference=lambda f: render_reference(node, f))
+                render_reference=lambda f: render_reference(node, f),
+                render_hint_reference=_render_hint_ref)
             try:
                 session.start()
             except Exception as exc:
@@ -1561,7 +1612,14 @@ def select_objects(node):
 
         def _on_save(res):
             sel = res["selection"]
-            _apply_selection(node, sel, res["plan"], res.get("quality", "Standard"))
+            plan_saved = res.get("plan") or {}
+            _apply_selection(node, sel, plan_saved, res.get("quality", "Standard"))
+            try:
+                # Keep the on-disk selection in sync with the confirmed node selection (also lets a
+                # stale node string knob fall back to the confirmed seed instead of re-detecting).
+                _write_selection_files(cache, sel, plan_saved)
+            except Exception:
+                pass
             # keep the manual selector coherent with what was actually saved in the Selector. A hint chosen
             # in the Selector's keying bar (even when the node was Auto) becomes the explicit hint preset.
             keying = bool((sel.get("green_screen") or {}).get("enabled"))
@@ -1578,12 +1636,15 @@ def select_objects(node):
             quality_label = "Standard"
         res = rotoist_selector.open_dialog(session, quality_label=quality_label, on_save=_on_save,
                                            on_render_reference=lambda f: render_reference(node, f),
+                                           on_render_hint_reference=_render_hint_ref,
                                            chroma_mode=chroma_mode)
         if res is None:
             _status(node, "selection cancelled")
             return
         if res.get("start_bake"):
-            run(node)
+            # pass through the review gate: allows this confirmed selection to bake, but never reopens
+            # the Selector in an infinite loop if the confirmation was not persisted for some reason.
+            run(node, _after_review=True)
         else:
             _status(node, "selection saved — press Run Rotoist to compute mattes")
     except Exception as exc:
@@ -3191,7 +3252,7 @@ def _start_objects(node, job):
     _start_object(node, job, 0)
 
 
-def run(node):
+def run(node, _after_review=False):
     """Run the planned job. GUI: background engine + QTimer polling; headless: blocking poll loop."""
     if nuke.toNode(node.fullName()) is None:
         return "error: node missing"
@@ -3220,7 +3281,40 @@ def run(node):
         # build + persist the keying selection automatically so Run works directly without opening the Selector
         hint = _hint_for_mode(chroma_mode)
         key_ok = bool(selection and (selection.get("green_screen") or {}).get("enabled"))
-        if (not key_ok) or _selection_hint(selection) != hint:
+        node_ok = bool(key_ok and _selection_hint(selection) == hint)
+        # A Selector save writes both the node knob and analysis/selection/selection.json. If the node
+        # string knob is stale/missing right after the modal dialog (or the node somehow lost a confirmed
+        # subject-hint seed), prefer the compatible saved selection on disk instead of rebuilding a blank
+        # one and looping back into the review gate.
+        disk_sel = _read_selection_file(cache)
+        if disk_sel is not None:
+            try:
+                disk_ok = (_selection_hint(disk_sel) == hint
+                           and _valid_existing_selection(cache, disk_sel, first, last) is not None)
+                if disk_ok and hint == "subject":
+                    disk_hinted = bool(disk_sel.get("hint_object")) and _subject_hint_ready(cache, disk_sel)
+                    disk_confirmed = disk_hinted and _subject_hint_confirmed(cache, disk_sel)
+                    node_hinted = bool(node_ok and selection.get("hint_object")
+                                       and _subject_hint_ready(cache, selection))
+                    node_confirmed = node_hinted and _subject_hint_confirmed(cache, selection)
+                    if not node_ok:
+                        disk_ok = disk_hinted
+                    elif disk_confirmed and not node_confirmed:
+                        disk_ok = True
+                    elif disk_hinted and not node_hinted:
+                        disk_ok = True
+                    else:
+                        disk_ok = False
+                elif disk_ok and node_ok:
+                    disk_ok = False
+                if disk_ok:
+                    selection = disk_sel
+                    _set_json_knob(node, "selection_json", selection)
+                    key_ok = node_ok = True
+            except Exception:
+                pass
+        mismatch = not node_ok
+        if mismatch:
             selection = _manual_keying_selection(node, first, last, selection if key_ok else None, hint=hint)
             try:
                 qsel = rotoist_plan.normalize_quality(node["quality"].value()) or "standard"
@@ -3290,6 +3384,10 @@ def run(node):
             except Exception:
                 pass
     if nuke.GUI and is_keying and hint_mode == "subject" and not _subject_hint_confirmed(cache, selection):
+        if _after_review:
+            msg = "error: subject hint confirmation was not saved - press Save selection in Selector and try again"
+            _status(node, msg, log=True)
+            return msg
         _status(node, "subject hint review required before baking - opening Selector to confirm the seed frame/mask", log=True)
         select_objects(node)
         try:

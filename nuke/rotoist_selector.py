@@ -318,7 +318,7 @@ class SelectionSession:
 
     def __init__(self, cache, analysis_dir, image_path, models_dir, python_exe, helper_script,
                  ref_frame=0, first=0, last=0, frame_count=1, ck_available=False, existing_selection=None,
-                 log_path="", nuke_dir="", render_reference=None):
+                 log_path="", nuke_dir="", render_reference=None, render_hint_reference=None):
         self.cache = cache.replace("\\", "/").rstrip("/")
         self.analysis_dir = analysis_dir.replace("\\", "/").rstrip("/")
         self.auto_dir = self.analysis_dir + "/auto"
@@ -335,6 +335,9 @@ class SelectionSession:
         self.log_path = log_path
         self.nuke_dir = nuke_dir
         self.render_reference = render_reference
+        # Separate renderer for subject-hint seed frames so a candidate frame never overwrites the
+        # main reference PNG (and each frame gets its own image path, so the preview actually updates).
+        self.render_hint_reference = render_hint_reference
         self.client = AnalysisClient(python_exe, helper_script, log_path=log_path,
                                      env=helper_env(python_exe, nuke_dir=nuke_dir))
         self.candidates = []
@@ -572,7 +575,7 @@ class SelectionSession:
     def analyze_hint_frame(self, frame, render_callback=None, grid=5, max_n=10):
         """Analyze a candidate seed frame for the subject hint without changing selection.reference_frame."""
         frame = int(frame)
-        cb = render_callback or self.render_reference
+        cb = render_callback or self.render_hint_reference or self.render_reference
         if cb is None:
             raise RuntimeError("no reference renderer available for hint frame analysis")
         self.start()
@@ -860,6 +863,22 @@ class SelectionSession:
         self.separate = False
         return self.hint_object
 
+    def ensure_hint_preview(self, render_callback=None):
+        """Render/show the confirmed seed frame when it differs from the selection reference frame (no SAM re-run)."""
+        if not (self.use_green_screen and self.hint_mode == "subject" and self.hint_object):
+            return ""
+        if self.hint_frame == self.ref_frame:
+            self.hint_preview_path = ""
+            return ""
+        if self.hint_preview_path and os.path.isfile(self.hint_preview_path):
+            return self.hint_preview_path
+        cb = render_callback or self.render_hint_reference
+        if cb is None:
+            return ""
+        png = str(cb(self.hint_frame)).replace("\\", "/")
+        self.hint_preview_path = png
+        return png
+
     def next_subject_hint(self):
         """Cycle to the next auto-detected candidate as the subject hint."""
         self.start()
@@ -897,7 +916,10 @@ class SelectionSession:
                         raise RuntimeError("auto subject hint mask missing: %s" % src)
                     dst = os.path.join(self.selection_dir, "hint_subject.png").replace("\\", "/")
                     os.makedirs(self.selection_dir, exist_ok=True)
-                    shutil.copyfile(src, dst)
+                    # Re-saving a loaded selection already points mask_file at hint_subject.png; copying a
+                    # file onto itself raises SameFileError (which used to trap Save/Start Bake in a loop).
+                    if os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dst)):
+                        shutil.copyfile(src, dst)
                 confirmed = bool(self.hint_confirmed)
                 out["hint_object"] = {
                     "label": str(self.hint_object.get("label") or "subject"),
@@ -983,7 +1005,8 @@ class SelectionSession:
 # ============================================================================================
 # PySide6 wizard window (imported/defined lazily so headless tests never need Qt)
 # ============================================================================================
-def open_dialog(session, quality_label="Standard", on_save=None, on_render_reference=None, chroma_mode="auto"):
+def open_dialog(session, quality_label="Standard", on_save=None, on_render_reference=None, chroma_mode="auto",
+                on_render_hint_reference=None):
     """Show the 2-step selector dialog (modal). Returns dict {selection, plan, quality, start_bake} or None.
 
     chroma_mode: 'auto' = ask the chroma question when a green/blue screen is detected; 'key' = manual chroma keyer
@@ -992,6 +1015,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
     """
     from PySide6 import QtCore, QtGui, QtWidgets
     Qt = QtCore.Qt
+    hint_render = on_render_hint_reference or on_render_reference
 
     class Canvas(QtWidgets.QWidget):
         def __init__(self, image_path, parent=None):
@@ -1661,7 +1685,13 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             self._update_next_enabled()
             self._sync_refine_marks()
             self.lbl_status1.setText(self._helper_note())
-            self.lbl_ref.setText("frame %d · %dx%d" % (session.ref_frame, int((session.init_result or {}).get("width", 0)), int((session.init_result or {}).get("height", 0))))
+            shown_w = int((session.init_result or {}).get("width", 0))
+            shown_h = int((session.init_result or {}).get("height", 0))
+            if hint_subject and session.hint_frame != session.ref_frame and session.hint_preview_path and os.path.isfile(session.hint_preview_path):
+                self.lbl_ref.setText("showing hint seed frame %d · %dx%d  (selection reference frame %d)" % (
+                    int(session.hint_frame), shown_w, shown_h, int(session.ref_frame)))
+            else:
+                self.lbl_ref.setText("frame %d · %dx%d" % (session.ref_frame, shown_w, shown_h))
 
         def _startup_flow(self):
             if self._busy:
@@ -1671,6 +1701,11 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
                 # existing saved selection (objects or screen-key mode): restore it, no question
                 self._auto_detect_on_open()
                 if session.use_green_screen:
+                    if session.hint_mode == "subject" and session.hint_frame != session.ref_frame:
+                        try:
+                            session.ensure_hint_preview(hint_render)
+                        except Exception:
+                            pass
                     self._refresh_all()
                     ho = session.hint_object or {}
                     if session.hint_mode == "chroma":
@@ -1883,7 +1918,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
                 frame = max(int(session.first), min(int(session.last), int(frame)))
             except Exception:
                 return
-            ho = self._busy_run(lambda: session.analyze_hint_frame(frame, on_render_reference), "Analyzing subject hint on frame %d (SAM)..." % frame)
+            ho = self._busy_run(lambda: session.analyze_hint_frame(frame, hint_render), "Analyzing subject hint on frame %d (SAM)..." % frame)
             if ho is None:
                 self._refresh_all()
                 self.lbl_status1.setText("Frame %d: no reliable subject candidate - try another suggested frame or Box/Click." % frame)
