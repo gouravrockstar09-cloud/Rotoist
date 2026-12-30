@@ -43,8 +43,9 @@ CHROMA_KEYER_TOOLTIP = (
     "key the screen (CorridorKey) or select separate mattes. CorridorKey (key screen): use Rotoist as a chroma keyer — "
     "the whole frame is keyed with CorridorKey without hints (Combined matte only); Selector opens in keying mode and "
     "Run Rotoist keys directly. CorridorKey + chroma hint: CorridorKey is guided by an automated rough foreground hint "
-    "computed per frame from the detected screen colour. CorridorKey + subject hint: CorridorKey is guided by an "
-    "automatically detected subject hint (Rough = SAM mask hint, Standard/Best = ViTMatte → CorridorKey). Keying modes "
+    "computed per frame from the detected screen colour. CorridorKey + subject hint: CorridorKey keys the screen guided "
+    "by a reviewed rough FULL-FOREGROUND hint (character, door, props and everything else that is not blue/green screen; "
+    "screen-colour reflections on foreground surfaces are protected; no ViTMatte object matte). Keying modes "
     "auto-detect the frames containing the screen and compute only that keying range. Separate mattes: never key, "
     "always select objects.")
 _CHROMA_KEYER_MODES = {
@@ -141,8 +142,8 @@ def _chroma_keyer_status_text(mode, rf):
         return ("chroma keyer: CorridorKey + chroma hint — whole frame keyed with CorridorKey guided by an automated "
                 "chroma hint (reference frame %d); press Run Rotoist" % int(rf))
     if hint == "subject":
-        return ("chroma keyer: CorridorKey + subject hint - CorridorKey guided by a subject hint (reference frame %d); "
-                "review/confirm the hint seed frame in Selector (Run Rotoist opens it before baking)" % int(rf))
+        return ("chroma keyer: CorridorKey + subject hint - CorridorKey keys the screen guided by a rough full-foreground "
+                "hint (reference frame %d); review/confirm the foreground hint seed frame in Selector (Run Rotoist opens it before baking)" % int(rf))
     return ("chroma keyer: CorridorKey (key screen) — whole frame keyed, no objects needed (reference frame %d); "
             "press Run Rotoist" % int(rf))
 
@@ -285,8 +286,16 @@ def _save_keying_range(cache, data):
         pass
 
 
+def _is_foreground_hint(ho):
+    src = str((ho or {}).get("source") or "").strip().lower()
+    return src.startswith("foreground") or str((ho or {}).get("label") or "").strip().lower() == "foreground"
+
+
 def _subject_hint_ready(cache, selection):
     ho = (selection or {}).get("hint_object") or {}
+    # Only the full-foreground keying hint is valid now; older SAM object/body-part subject hints are re-generated.
+    if not _is_foreground_hint(ho):
+        return False
     rel = str(ho.get("mask_rel") or "").replace("\\", "/")
     return bool(ho) and bool(rel) and os.path.isfile(cache + "/" + rel)
 
@@ -300,10 +309,10 @@ def _subject_hint_confirmed(cache, selection):
 
 
 def _ensure_subject_hint(node, cache, selection, first, last, ref_frame):
-    """Auto-detect the subject hint mask for keying (SAM auto-detect on the reference frame). Returns (selection, ok)."""
+    """Build the rough full-foreground subject hint for keying (screen detection + foreground objects). Returns (selection, ok)."""
     if _subject_hint_ready(cache, selection):
         return selection, True
-    _status(node, "auto subject hint: detecting subject on reference frame %d (SAM 3.1)\u2026" % int(ref_frame), log=True)
+    _status(node, "auto subject hint: building full-foreground hint on reference frame %d (screen detection + foreground objects)\u2026" % int(ref_frame), log=True)
     _ui_pump()
     try:
         eng = _inner(node, "Engine")
@@ -337,11 +346,11 @@ def _ensure_subject_hint(node, cache, selection, first, last, ref_frame):
         shutil.copyfile(ho["mask_file"], dst)
     except Exception:
         return selection, False
-    hint_obj = {"label": str(ho.get("label") or "subject"), "category": str(ho.get("category") or "object"),
-                "confidence": float(ho.get("confidence") or 0.0), "metrics": ho.get("metrics") or {},
-                "detected_category": str(ho.get("detected_category") or ho.get("category") or "object"),
-                "detected_label": str(ho.get("detected_label") or ho.get("label") or ""),
-                "mask_rel": dst_rel, "source": "auto_hint",
+    hint_obj = {"label": str(ho.get("label") or "foreground"), "category": str(ho.get("category") or "foreground"),
+                "confidence": float(ho.get("confidence") or 1.0), "metrics": ho.get("metrics") or {},
+                "detected_category": str(ho.get("detected_category") or ho.get("category") or "foreground"),
+                "detected_label": str(ho.get("detected_label") or ho.get("label") or "foreground"),
+                "mask_rel": dst_rel, "source": str(ho.get("source") or "foreground_hint"),
                 "frame": int(ref_frame), "confirmed": True}
     try:
         hint_obj["warnings"] = rotoist_selector.hint_warnings(hint_obj, int(ref_frame), int(first), int(last))
@@ -350,8 +359,8 @@ def _ensure_subject_hint(node, cache, selection, first, last, ref_frame):
     selection.setdefault("green_screen", {})["hint"] = "subject"
     selection["hint_object"] = hint_obj
     extra = (" [review: %s]" % " ".join(hint_obj["warnings"])) if hint_obj.get("warnings") else ""
-    _status(node, "auto subject hint: %s (%s, %.0f%%) on frame %d \u2014 CorridorKey is guided by this subject%s" % (
-        hint_obj["label"], hint_obj["category"], 100.0 * hint_obj["confidence"], int(ref_frame), extra), log=True)
+    _status(node, "auto subject hint: %s (%s) full-foreground hint on frame %d \u2014 CorridorKey keys the screen with this foreground guide%s" % (
+        hint_obj["label"], hint_obj["category"], int(ref_frame), extra), log=True)
     return selection, True
 
 
@@ -696,9 +705,9 @@ HELP_HTML = """
 <b>CorridorKey hint</b> buttons in the keying bar (<i>No hint</i> / <i>Chroma hint</i> / <i>Subject hint</i>) to add or
 change a hint. You can also set <b>chroma keyer</b> manually to
 <i>CorridorKey (key screen)</i> (no hint), <i>CorridorKey + chroma hint</i> (automated rough foreground hint from the
-screen colour) or <i>CorridorKey + subject hint</i> (automatically detected subject hint: SAM mask hint in Rough,
-ViTMatte → CorridorKey in Standard/Best) and press Run directly. Keying modes auto-detect the frames containing the
-screen and compute only that keying range.<br>
+screen colour) or <i>CorridorKey + subject hint</i> (rough full-foreground hint: character, door, props and everything
+that is not blue/green screen; reflections protected; CorridorKey keys the screen - no object matte) and press Run directly.
+Keying modes auto-detect the frames containing the screen and compute only that keying range.<br>
 <b>4.</b> Pick <b>Quality</b> (Rough / Standard / Best). Rotoist automatically chooses the best preset per object — e.g. ball → fast
 ViTMatte, character/hair → ViTMatte + hair + CorridorKey, green screen → CorridorKey without hint — and shows the auto plan.<br>
 <b>5.</b> Press <b>Run Rotoist</b>. Completed mattes appear in <i>&lt;cache&gt;/out/combined/</i> and/or
@@ -1479,6 +1488,8 @@ def _valid_existing_selection(cache, sel, first=None, last=None):
             if str(gs.get("hint") or "none").lower() == "subject":
                 ho = sel.get("hint_object") or {}
                 rel = str(ho.get("mask_rel") or "").replace("\\", "/").lstrip("/")
+                if not _is_foreground_hint(ho):
+                    return None      # legacy SAM object subject hint -> treat as new selection (build foreground hint)
                 if not rel or not os.path.isfile(cache + "/" + rel):
                     return None      # subject hint mask missing -> treat as a new selection (re-detect)
             return sel
@@ -3368,7 +3379,7 @@ def run(node, _after_review=False):
     ref_frame = int(selection.get("reference_frame", int(node["ref_frame"].value())))
     if ref_frame < first or ref_frame > last:
         ref_frame = first
-    # ---- automated subject hint (CorridorKey + subject hint): SAM auto-detect on the reference frame
+    # ---- subject hint (CorridorKey + subject hint): rough full-foreground keying hint (character, door, props; blue screen removed)
     is_keying = bool((selection.get("green_screen") or {}).get("enabled"))
     hint_mode = _selection_hint(selection) if is_keying else "none"
     # Subject-hint seed frame is separate from selection.reference_frame; the engine tracker must be seeded on
@@ -3401,8 +3412,8 @@ def run(node, _after_review=False):
             _apply_selection(node, selection, plan, str(node["quality"].value()))
             _write_selection_files(cache, selection, plan)
             ho = selection.get("hint_object") or {}
-            _status(node, "auto subject hint: %s (%s, %.0f%%) \u2014 CorridorKey is guided by this subject" % (
-                ho.get("label", "subject"), ho.get("category", "object"), 100.0 * float(ho.get("confidence", 0.0) or 0.0)), log=True)
+            _status(node, "auto subject hint: %s (%s) full-foreground hint \u2014 CorridorKey keys the screen with this foreground guide" % (
+                ho.get("label", "foreground"), ho.get("category", "foreground")), log=True)
         else:
             # fallback: automated chroma hint so the job still runs automatically
             selection = _manual_keying_selection(node, first, last, selection, hint="chroma")

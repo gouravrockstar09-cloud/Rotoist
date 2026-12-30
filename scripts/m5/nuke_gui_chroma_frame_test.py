@@ -1084,15 +1084,15 @@ def after_subject_hint_flow(gh):
         sel = json.loads(str(gh["selection_json"].value() or "{}"))
         ho = sel.get("hint_object") or {}
         hmask = CACHE + "_hint/analysis/selection/hint_subject.png"
-        check("CF19 chroma keyer = CorridorKey + subject hint builds keying plan immediately at Viewer frame 3 (prompt maskfile, ViTMatte → CorridorKey, hint_quality 0.90)",
+        check("CF19 chroma keyer = CorridorKey + subject hint builds keying plan immediately at Viewer frame 3 (prompt maskfile, CorridorKey keying hint_quality 0.60, no ViTMatte object matte)",
               (ss.get("gs") or {}).get("hint") == "subject" and ss.get("ref") == 3 and ss.get("prompt") == "maskfile"
-              and ss.get("refiner") == "vitmatte_ck" and abs(float(ss.get("hq", 0.0)) - 0.90) < 1e-6
+              and ss.get("refiner") == "corridorkey" and abs(float(ss.get("hq", 0.0)) - 0.60) < 1e-6
               and ss.get("label") == "CorridorKey (auto subject hint)"
               and str(ss.get("mask_rel") or "").endswith("hint_subject.png"),
               "sel=%s" % ss)
-        check("CF20 Selector opened with subject hint mode: auto-detects hint subject (SAM, no prompt), UI shows subject hint + pick button, plan CorridorKey (auto subject hint), saves hint_subject.png",
+        check("CF20 Selector opened with subject hint mode: builds rough full-foreground hint (no prompt), UI shows foreground hint + re-detect button, plan CorridorKey keying, saves hint_subject.png",
               sf.get("err") == "" and sf.get("prompt_seen") == 0 and v.get("use_gs") and v.get("hint_mode") == "subject"
-              and v.get("has_hint_obj") and v.get("hint_label") and v.get("bar_visible") and v.get("mode_key")
+              and v.get("has_hint_obj") and v.get("hint_label") == "foreground" and v.get("bar_visible") and v.get("mode_key")
               and "+ subject hint" in v.get("lbl_chroma", "") and "auto subject hint" in v.get("lbl_keying", "")
               and v.get("lbl_hint_visible") and "Auto hint subject" in v.get("lbl_hint", "")
               and v.get("hint_label") in v.get("lbl_hint", "") and v.get("btn_pick_visible")
@@ -1101,8 +1101,10 @@ def after_subject_hint_flow(gh):
               and sf.get("stack_plan") == 1 and "CorridorKey (auto subject hint)" in sf.get("plan_text", "")
               and "Combined matte" in sf.get("plan_text", "") and "Separate matte per object" not in sf.get("plan_text", "")
               and (sel.get("green_screen") or {}).get("hint") == "subject" and str(ho.get("mask_rel")) == "analysis/selection/hint_subject.png"
+              and ho.get("source") == "foreground_hint" and ho.get("category") == "foreground"
               and os.path.isfile(hmask) and (sel.get("outputs") or {}) == {"combined": True, "separate": False}
               and v.get("hint_panel") and v.get("hint_frame_count", 0) >= 1 and "Seed frame: 3" in v.get("hint_seed_label", "")
+              and "foreground covers" in v.get("hint_seed_label", "")
               and ho.get("confirmed") is True and int(ho.get("frame", -1)) == 3
               and "selection saved" in str(sf.get("gate_status", ""))
               and "green-screen key" in str(gh["selection_summary"].value()) and "Combined" in str(gh["selection_summary"].value()),
@@ -1275,10 +1277,10 @@ def after_hintbar_save(gb):
               and rec.get("stack_chroma") == 1 and "CorridorKey (auto chroma hint)" in rec.get("plan_chroma", "")
               and "Combined matte" in rec.get("plan_chroma", "") and "Separate matte per object" not in rec.get("plan_chroma", ""),
               "sep=%s s2c=%s plan_ok=%s" % (sep, s2c, "CorridorKey (auto chroma hint)" in rec.get("plan_chroma", "")))
-        check("CF23 clicking Subject hint switches live to auto subject hint (SAM auto-detect, subject label, pick button, plan)",
+        check("CF23 clicking Subject hint switches live to rough full-foreground hint (foreground label, re-detect button, CorridorKey keying plan)",
               sub.get("use_gs") and sub.get("mode_key") and sub.get("hint_mode") == "subject" and sub.get("hint_subject")
               and not sub.get("hint_none") and not sub.get("hint_chroma") and sub.get("has_hint_obj")
-              and sub.get("hint_label") and "+ subject hint" in sub.get("lbl_chroma", "")
+              and sub.get("hint_label") == "foreground" and "+ subject hint" in sub.get("lbl_chroma", "")
               and "auto subject hint" in sub.get("lbl_keying", "") and sub.get("lbl_hint_visible")
               and "Auto hint subject" in sub.get("lbl_hint", "") and sub.get("hint_label") in sub.get("lbl_hint", "")
               and sub.get("pick_visible") and rec.get("stack_subject") == 1

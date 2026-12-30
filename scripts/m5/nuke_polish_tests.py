@@ -760,11 +760,12 @@ def test_keying_hints_and_range():
     plr = ((pjr.get("objects") or [{}])[0].get("pipeline") or {})
     g["quality"].setValue("Standard")
     rotoist_simple.knob_changed(g, g.knob("quality"))
-    check("CK9a subject hint plans: Standard = maskfile + ViTMatte → CorridorKey hint_quality 0.90, Rough = maskfile + CorridorKey 0.75 (Combined only)",
+    check("CK9a subject hint plans as pure CorridorKey keying (maskfile + CorridorKey hint_quality 0.60, no ViTMatte object matte) for Standard and Rough (Combined only)",
           (sel.get("green_screen") or {}).get("hint") == "subject" and pl.get("hint") == "subject" and pl.get("prompt") == "maskfile"
-          and pl.get("refiner") == "vitmatte_ck" and abs(float(pl.get("hint_quality", 0.0)) - 0.90) < 1e-6
+          and pl.get("refiner") == "corridorkey" and abs(float(pl.get("hint_quality", 0.0)) - 0.60) < 1e-6
+          and not pl.get("hair") and not pl.get("guide")
           and o.get("pipeline_label") == "CorridorKey (auto subject hint)"
-          and plr.get("refiner") == "corridorkey" and plr.get("prompt") == "maskfile" and abs(float(plr.get("hint_quality", 0.0)) - 0.75) < 1e-6,
+          and plr.get("refiner") == "corridorkey" and plr.get("prompt") == "maskfile" and abs(float(plr.get("hint_quality", 0.0)) - 0.60) < 1e-6,
           "std=%s/%s/%.2f | rough=%s/%s/%.2f" % (pl.get("prompt"), pl.get("refiner"), float(pl.get("hint_quality", 0)), plr.get("prompt"), plr.get("refiner"), float(plr.get("hint_quality", 0))))
     t0 = time.time()
     st = rotoist_simple.run(g)
@@ -776,18 +777,21 @@ def test_keying_hints_and_range():
     pl2 = ((pj2.get("objects") or [{}])[0].get("pipeline") or {})
     files = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/subject_hint_standard/subject_hint_standard.*.exr"))
     manif = manifests(cache)
-    vck = [m for m in manif if (m.get("refiner") or {}).get("mode") == "vitmatte_ck"]
+    vck = [m for m in manif if (m.get("refiner") or {}).get("mode") == "corridorkey"]
     ck0 = ((vck[0].get("corridorkey") or {}) if vck else {})
     vlogs = sorted(glob.glob(cache + "/work/engine_cache/jobs/*/log.txt"))
     vlog = open(vlogs[0], encoding="utf-8", errors="replace").read() if vlogs else ""
-    check("CK9b Standard run auto-detects the subject hint (SAM), saves hint_subject.png, runs ViTMatte -> CorridorKey with hint frames and writes combined EXRs",
-          str(st).startswith("done:") and os.path.isfile(hmask) and bool(ho.get("label"))
+    check("CK9b Standard run builds rough full-foreground subject hint, saves hint_subject.png, runs CorridorKey keying with SAM hint frames (no ViTMatte) and writes combined EXRs",
+          str(st).startswith("done:") and os.path.isfile(hmask) and ho.get("label") == "foreground"
+          and ho.get("source") == "foreground_hint" and ho.get("category") == "foreground"
           and str((sel2.get("green_screen") or {}).get("key") or "") in ("green", "blue")
-          and pl2.get("refiner") == "vitmatte_ck" and str((pj2.get("objects") or [{}])[0].get("mask_rel")) == "analysis/selection/hint_subject.png"
+          and pl2.get("refiner") == "corridorkey" and str((pj2.get("objects") or [{}])[0].get("mask_rel")) == "analysis/selection/hint_subject.png"
           and files == ["subject_hint_standard.0000.exr", "subject_hint_standard.0001.exr"] and len(vck) == 1
-          and ck0.get("hint_from") == "vitmatte" and ck0.get("hint_frames") is True
+          and ck0.get("hint_from") == "sam-mask" and ck0.get("hint_frames") is True
+          and abs(float(ck0.get("hint_quality", 0.0)) - 0.60) < 1e-6
           and "released SAM 3.1 session before refine/hint stage" in vlog
-          and "CorridorKey hint (ViTMatte): frame" in vlog
+          and "CorridorKey hint (SAM mask): frame" in vlog
+          and "CorridorKey hint (ViTMatte)" not in vlog
           and ho.get("confirmed") is True and int(ho.get("frame", -1)) == int(sel2.get("reference_frame", -2))
           and ("keying range" not in str(st)),   # all frames detected -> no skipped frames note
           "%.1fs | %s | hint=%s (%s) | files=%s | hint_from=%s | sam_release=%s | seed=%s/%s" % (
@@ -810,15 +814,15 @@ def test_keying_hints_and_range():
     check("CK9c confirmed hint seed is locked to its frame on rerun (Viewer frame change does not re-detect or replace hint_subject.png)",
           str(st3).startswith("done:") and bool(mask_before) and mask_after == mask_before
           and int(ho3.get("frame", -1)) == int(ho.get("frame", -2)) and ho3.get("confirmed") is True
-          and "auto subject hint: detecting subject" not in new_log,
+          and "building full-foreground hint" not in new_log and "auto subject hint:" not in new_log,
           "seed=%s->%s confirmed=%s mask_same=%s log_new=%r" % (
               ho.get("frame"), ho3.get("frame"), ho3.get("confirmed"), mask_after == mask_before, new_log[-120:]))
     nuke.delete(g); nuke.delete(r)
 
 
 def test_hint_cancel_resume():
-    import rotoist_simple
-    log("== P9. Subject-hint ViTMatte: cooperative cancel, resumable hint staging, capped tiles/coarse hair context ==")
+    import rotoist_simple, rotoist_plan
+    log("== P9. ViTMatte hint staging (object pipeline): cooperative cancel, resumable hint staging, capped tiles/coarse hair context ==")
     seq = POL + "/p9_cancel_seq"
     fresh_dir(seq)
     src_png = PLATE + "/plate.000000.png"
@@ -827,7 +831,7 @@ def test_hint_cancel_resume():
     cache = POL + "/p9_cancel_cache"
     fresh_dir(cache)
     os.makedirs(cache + "/analysis/selection", exist_ok=True)
-    mask_path = cache + "/analysis/selection/hint_subject.png"
+    mask_path = cache + "/analysis/selection/obj01_character.png"
     subprocess.run([PY, "-c",
                     "import sys; from PIL import Image, ImageDraw; "
                     "im=Image.new('L',(2048,1080),0); ImageDraw.Draw(im).ellipse((100,50,1900,1030),fill=255); "
@@ -839,19 +843,20 @@ def test_hint_cancel_resume():
     rotoist_simple.range_from_input(g)
     g["cache_dir"].setValue(cache)
     g["quality"].setValue("Standard")
-    g["chroma_keyer"].setValue("CorridorKey + subject hint")
-    rotoist_simple.knob_changed(g, g.knob("chroma_keyer"))
-    sel = json.loads(str(g["selection_json"].value() or "{}"))
-    sel.setdefault("green_screen", {})["hint"] = "subject"
-    sel["hint_object"] = {"label": "subject", "category": "object", "confidence": 0.5,
-                          "mask_rel": "analysis/selection/hint_subject.png", "source": "auto_hint"}
+    sel = {"version": 1, "reference_frame": 0, "green_screen": {"enabled": False, "key": None},
+           "outputs": {"combined": True, "separate": False},
+           "objects": [{"id": 1, "label": "character", "category": "character", "detected_category": "character",
+                        "detected_label": "person", "confidence": 0.9, "source": "manual",
+                        "metrics": {"area_frac": 0.5, "complexity": 4.5, "border_touch": 0.0, "size": [2048, 1080]},
+                        "mask_rel": "analysis/selection/obj01_character.png"}]}
     rotoist_simple._set_json_knob(g, "selection_json", sel)
     orig_cfg = rotoist_simple._configure_engine
     orig_poll = rotoist_simple._poll_engine
+    orig_at = rotoist_plan._auto_tune_config
 
     def cfg_no_track(*a, **kw):
         eng = orig_cfg(*a, **kw)
-        rotoist_simple._set_eng(eng, "Track", False)   # keep the same hint mask on all 4 test frames
+        rotoist_simple._set_eng(eng, "Track", False)   # keep the same object mask on all 4 test frames
         return eng
 
     state = {"cancel_t0": None, "hints_at_cancel": 0, "saw_hint_status": False}
@@ -876,6 +881,7 @@ def test_hint_cancel_resume():
     try:
         rotoist_simple._configure_engine = cfg_no_track
         rotoist_simple._poll_engine = poll_hook
+        rotoist_plan._auto_tune_config = lambda *a, **kw: {"method": "heuristic", "enabled": False, "candidates": []}
         t0 = time.time()
         st1 = rotoist_simple.run(g)
         el1 = time.time() - t0
@@ -885,7 +891,7 @@ def test_hint_cancel_resume():
     hint_files1 = glob.glob(cache + "/work/engine_cache/jobs/*/ck/hint/hint.*.exr")
     hint_dir = os.path.dirname(hint_files1[0]) if hint_files1 else ""
     done1 = bool(hint_dir and os.path.exists(hint_dir + "/.done"))
-    out1 = glob.glob(cache + "/out/keying/subject_hint_standard/*.exr")
+    out1 = glob.glob(cache + "/out/combined/*.exr") + glob.glob(cache + "/out/objects/*/*.exr")
     snap1 = json.loads(str(g["progress_json"].value() or "{}")) if g.knob("progress_json") else {}
     check("HC1 Cancel during ViTMatte hint stage stops promptly (engine acknowledged; partial hint kept, no .done, no CK/outputs)",
           str(st1).startswith("cancelled") and g["job_running"].value() == 0 and snap1.get("state") == "cancelled"
@@ -905,11 +911,12 @@ def test_hint_cancel_resume():
         el2 = time.time() - t0
     finally:
         rotoist_simple._configure_engine = orig_cfg
+        rotoist_plan._auto_tune_config = orig_at
     log2 = open(log_paths[0], encoding="utf-8", errors="replace").read() if log_paths else ""
     hint_files2 = sorted(hint_dir + "/hint.%06d.exr" % i for i in range(4)) if hint_dir else []
     h0_same = bool(h0_path and os.path.isfile(h0_path) and open(h0_path, "rb").read() == h0_bytes
                    and abs(os.path.getmtime(h0_path) - h0_mtime) < 0.01)
-    out2 = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/keying/subject_hint_standard/*.exr"))
+    out2 = sorted(os.path.basename(p) for p in glob.glob(cache + "/out/combined/combined.*.exr"))
     check("HC2 Rerun after cancel resumes staged hint frames (reused, byte-identical) and completes CorridorKey outputs",
           str(st2).startswith("done:") and g["ready"].value() == 1
           and len(hint_files1) >= 1 and all(os.path.isfile(p) for p in hint_files2)

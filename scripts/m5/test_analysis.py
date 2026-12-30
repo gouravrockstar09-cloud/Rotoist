@@ -12,6 +12,9 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
+from PIL import Image, ImageDraw
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 M5 = ROOT / "cache" / "Rotoist" / "m5"
 OUT = M5 / "test_analysis"
@@ -102,6 +105,47 @@ def main():
         check("A4 box prompt classification low-confidence synthetic falls back to object category",
               r.get("ok") and r.get("category") in ("object", "ball", "vehicle") and 0.0 <= r.get("confidence", 1) <= 1.0,
               "%s / %s %.2f" % (r.get("label"), r.get("category"), r.get("confidence", 0)))
+        r = h.call({"cmd": "foreground_hint", "grid": 3, "max": 6})
+        fm = r.get("metrics") or {}
+        fg0 = float(fm.get("area_frac", 0.0))
+        fg_file = r.get("mask_file", "")
+        check("A4b foreground_hint builds rough full-foreground keying hint (all non-screen foreground, screen removed, reflections metric)",
+              r.get("ok") and r.get("label") == "foreground" and r.get("category") == "foreground"
+              and r.get("source") == "foreground_hint" and os.path.isfile(fg_file)
+              and 0.05 < fg0 < 0.45 and 0.55 < float(fm.get("screen_frac", 0.0)) < 0.95
+              and fm.get("reflection_fixed_frac") is not None and r["_elapsed"] < 25.0,
+              "area %.3f screen %.3f chroma_fg %.3f refl_fixed %.4f %.2fs" % (
+                  fg0, fm.get("screen_frac", -1), fm.get("chroma_foreground_frac", -1),
+                  fm.get("reflection_fixed_frac", -1), r["_elapsed"]))
+        # reflection on a foreground door: blue screen colour inside foreground must stay foreground (no chroma hole)
+        refl_img = OUT / "reflection.png"
+        im = Image.new("RGB", (640, 360), (25, 90, 220))
+        dr = ImageDraw.Draw(im)
+        dr.rectangle((0, 0, 260, 359), fill=(120, 82, 50))         # door (foreground, touches frame edge)
+        dr.rectangle((0, 100, 100, 220), fill=(25, 90, 220))      # blue-screen reflection on the door (touches border)
+        dr.ellipse((320, 80, 520, 340), fill=(180, 140, 110))      # character (foreground)
+        im.save(str(refl_img))
+        o2 = OUT / "refl"; o2.mkdir()
+        r = h.call({"cmd": "init", "image": str(refl_img), "models_dir": str(MODELS), "out_dir": str(o2), "use_cuda": True})
+        r = h.call({"cmd": "foreground_hint", "grid": 2, "max": 2})
+        fm2 = r.get("metrics") or {}
+        mask_arr = np.asarray(Image.open(r.get("mask_file", "")).convert("L")) if os.path.isfile(r.get("mask_file", "")) else None
+        door_fg = bool(mask_arr is not None and mask_arr[160, 50] > 127)
+        screen_bg = bool(mask_arr is not None and mask_arr[10, 620] < 128)
+        check("A4d foreground_hint protects foreground against screen-colour reflections (blue reflection inside door stays foreground; backdrop stays screen)",
+              r.get("ok") and door_fg and screen_bg and float(fm2.get("reflection_fixed_frac", 0.0)) > 0.005
+              and 0.15 < float(fm2.get("area_frac", 0.0)) < 0.7,
+              "door_fg=%s bg=%s area=%.3f refl_fixed=%.4f" % (door_fg, screen_bg, float(fm2.get("area_frac", 0.0)), float(fm2.get("reflection_fixed_frac", 0.0))))
+        fg_base = float(fm2.get("area_frac", 0.0))
+        r = h.call({"cmd": "foreground_edit", "base_mask_file": r.get("mask_file"), "box": [0.49, 0.2, 0.82, 0.96], "mode": "remove", "tag": "fg_test"})
+        fg_rem = float((r.get("metrics") or {}).get("area_frac", fg_base))
+        r2 = h.call({"cmd": "foreground_edit", "base_mask_file": r.get("mask_file"), "box": [0.49, 0.2, 0.82, 0.96], "mode": "add", "tag": "fg_test"})
+        fg_add = float((r2.get("metrics") or {}).get("area_frac", 0.0))
+        check("A4c foreground_edit removes/adds a foreground object region (manual correction on the rough foreground hint)",
+              r.get("ok") and r.get("source") == "foreground_manual" and r.get("edited") is True
+              and os.path.isfile(r.get("mask_file", "")) and fg_rem < fg_base - 0.02
+              and r2.get("ok") and fg_add > fg_rem + 0.02 and abs(fg_add - fg_base) < 0.08,
+              "base %.3f -> remove %.3f -> add %.3f" % (fg_base, fg_rem, fg_add))
 
         # ---------------- bus: real-ish image, proposals + click + classifier ----------------
         o = OUT / "bus"; o.mkdir()

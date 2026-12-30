@@ -141,9 +141,11 @@ def driver():
                 if dlg._busy or int(dlg.session.hint_frame) != 2:
                     return
                 refs["state"] = 2
+                ho_p = dlg.session.hint_object or {}
                 refs["picked"] = {
                     "hint_frame": int(dlg.session.hint_frame), "ref": int(dlg.session.ref_frame),
-                    "hint_obj_frame": (dlg.session.hint_object or {}).get("frame"),
+                    "hint_obj_frame": ho_p.get("frame"), "hint_label": str(ho_p.get("label") or ""),
+                    "hint_cat": str(ho_p.get("category") or ""), "hint_source": str(ho_p.get("source") or ""),
                     "preview": str(dlg.session.hint_preview_path), "image": str(dlg.session.image_path),
                     "canvas_path": str(getattr(dlg, "canvas_path", "")), "canvas_px": canvas_px(dlg),
                     "ref_px": file_px(CACHE + "/analysis/reference.png"),
@@ -209,6 +211,7 @@ def after_pick_save():
         refs["after_save"] = {
             "status": str(g["status"].value())[:160], "confirmed": ho.get("confirmed"), "frame": ho.get("frame"),
             "ref": sel.get("reference_frame"), "job_running": g["job_running"].value(),
+            "label": ho.get("label"), "source": ho.get("source"),
         }
         phase_fallback()
     except Exception:
@@ -356,15 +359,18 @@ def verify_results():
     fb = refs.get("fallback") or {}
     ref_path = CACHE + "/analysis/reference.png"
     hint_path = CACHE + "/analysis/hint_frames/hint_000002.png"
-    check("HR1 clicking suggested seed frame 2 switches the actual canvas frame (blue marker), keeps main reference.png on frame 3 and labels the shown seed frame",
+    check("HR1 clicking suggested seed frame 2 builds the rough full-foreground hint and switches the actual canvas frame (blue marker), keeps main reference.png on frame 3 and labels the shown seed frame",
           init.get("canvas_px") == (20, 190, 45) and picked.get("hint_frame") == 2 and picked.get("ref") == 1
+          and picked.get("hint_label") == "foreground" and picked.get("hint_cat") == "foreground"
+          and picked.get("hint_source") == "foreground_hint"
           and picked.get("canvas_px") == (35, 70, 205) and picked.get("ref_px") == (20, 190, 45)
           and os.path.normcase(picked.get("preview", "")) != os.path.normcase(ref_path)
           and os.path.isfile(hint_path) and os.path.normcase(picked.get("canvas_path", "")) == os.path.normcase(hint_path)
           and "hint seed frame 2" in picked.get("lbl_ref", "") and "Seed frame: 2" in picked.get("lbl_seed", ""),
           "init=%s picked=%s" % (init, picked))
-    check("HR2 Save selection persists confirmed seed frame 2 separately from reference frame 1",
+    check("HR2 Save selection persists confirmed foreground hint seed frame 2 separately from reference frame 1",
           asave.get("confirmed") is True and asave.get("frame") == 2 and asave.get("ref") == 1 and asave.get("job_running") == 0
+          and asave.get("label") == "foreground" and asave.get("source") == "foreground_hint"
           and "selection saved" in asave.get("status", ""),
           "after_save=%s" % (asave,))
     check("HR3 reopening the confirmed subject hint renders the seed frame preview, keeps seed/confirmation and Start Bake starts without warnings",

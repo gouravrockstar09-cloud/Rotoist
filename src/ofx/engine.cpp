@@ -763,6 +763,13 @@ static void stageCkHints(const ResolvedJob& rj, const JobSpec& spec, ModelSet& m
         } else {
             if (mw != meta.w || mh != meta.h) throw std::runtime_error("mask cache size mismatch at frame " + std::to_string(f));
             vals = m.a; w = mw; h = mh;
+            // Rough foreground hint for CorridorKey keying: fill enclosed background holes (up to 5% of the frame)
+            // such as a blue/green screen reflection on a door/set surface that the colour mask or SAM tracker
+            // punched into foreground. Actual screen background touches the border (or is larger) and is untouched.
+            if (spec.promptType == "maskfile" && w > 0 && h > 0) {
+                const int holeCap = std::max(1, (int)(0.05 * (double)w * (double)h));
+                cleanComponents(vals, w, h, 0, holeCap);
+            }
         }
         throwIfCancelled(cancelled);
         std::vector<float> out;

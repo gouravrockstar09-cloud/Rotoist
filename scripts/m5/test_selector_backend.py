@@ -191,25 +191,30 @@ def main():
         s4.set_green_screen(True)
         s4.set_hint_mode("subject")
         s4.hint_frame = 7
-        s4.hint_object = {"label": "manual hint", "category": "character", "detected_label": "character", "confidence": 0.8,
-                          "metrics": {"area_frac": 0.2, "bbox": [0.3, 0.1, 0.7, 0.9], "border_touch": 0.05},
-                          "mask_file": str(PLATE), "mask_rel": "analysis/selection/hint_subject.png", "source": "manual_hint"}
+        s4.hint_object = {"label": "foreground", "category": "foreground", "detected_label": "foreground", "confidence": 1.0,
+                          "metrics": {"area_frac": 0.85, "bbox": [0.0, 0.0, 1.0, 1.0], "border_touch": 0.8,
+                                      "foreground_frac": 0.85, "screen_frac": 0.15, "reflection_fixed_frac": 0.04},
+                          "mask_file": str(PLATE), "mask_rel": "analysis/selection/hint_subject.png", "source": "foreground_hint"}
         s4.hint_warnings = []
         pl4, sel4 = s4.build_plan("Best")
         unsaved_ok = (sel4["reference_frame"] == 5 and sel4["hint_object"]["frame"] == 7
                       and sel4["hint_object"]["confirmed"] is False and pl4.get("hint_frame") == 7
-                      and pl4.get("hint_confirmed") is False)
+                      and pl4.get("hint_confirmed") is False
+                      and (pl4.get("objects") or [{}])[0].get("pipeline", {}).get("refiner") == "corridorkey"
+                      and abs(float((pl4.get("objects") or [{}])[0].get("pipeline", {}).get("hint_quality", 0.0)) - 0.60) < 1e-6)
         saved4 = s4.save(plan=pl4, quality_label="Best")
         sel_json = json.load(open(hr / "analysis" / "selection" / "selection.json", encoding="utf-8"))
         s5 = make_session(hr, PLATE, existing=sel_json, first=0, last=9, ref_frame=5)
         try:
             reload_ok = (s5.hint_mode == "subject" and s5.hint_frame == 7 and s5.hint_confirmed is True
-                         and (s5.hint_object or {}).get("frame") == 7 and (s5.hint_object or {}).get("confirmed") is True)
+                         and (s5.hint_object or {}).get("frame") == 7 and (s5.hint_object or {}).get("confirmed") is True
+                         and (s5.hint_object or {}).get("source") == "foreground_hint")
         finally:
             s5.close()
-        check("B17 hint seed frame persists separately from reference_frame; plan starts unconfirmed and save confirms/reloads it",
+        check("B17 foreground hint seed persists separately from reference_frame; keying plan is CorridorKey 0.60 (no ViTMatte); save confirms/reloads",
               unsaved_ok and saved4["reference_frame"] == 5 and saved4["hint_object"]["frame"] == 7
               and saved4["hint_object"]["confirmed"] is True and sel_json["hint_object"]["confirmed"] is True
+              and sel_json["hint_object"]["source"] == "foreground_hint"
               and os.path.isfile(hr / "analysis" / "selection" / "hint_subject.png") and reload_ok,
               "unsaved=%s saved=%s reload=%s" % (unsaved_ok, saved4.get("hint_object"), reload_ok))
     finally:
@@ -227,10 +232,11 @@ def main():
         s6.set_green_screen(True)
         s6.set_hint_mode("subject")
         s6.hint_frame = 7
-        s6.hint_object = {"label": "loaded hint", "category": "character", "detected_label": "character", "confidence": 0.8,
-                          "metrics": {"area_frac": 0.2, "bbox": [0.3, 0.1, 0.7, 0.9], "border_touch": 0.05},
+        s6.hint_object = {"label": "foreground", "category": "foreground", "detected_label": "foreground", "confidence": 1.0,
+                          "metrics": {"area_frac": 0.85, "bbox": [0.0, 0.0, 1.0, 1.0], "border_touch": 0.8,
+                                      "foreground_frac": 0.85, "screen_frac": 0.15, "reflection_fixed_frac": 0.04},
                           "mask_file": str(dst_mask).replace("\\", "/"), "mask_rel": "analysis/selection/hint_subject.png",
-                          "source": "auto_hint", "frame": 7, "confirmed": True}
+                          "source": "foreground_hint", "frame": 7, "confirmed": True}
         s6.hint_warnings = []
         pl6, _ = s6.build_plan("Best")
         saved6 = s6.save(plan=pl6, quality_label="Best")
@@ -247,6 +253,17 @@ def main():
               "preview=%s main=%s" % (preview, s6.image_path))
     finally:
         s6.close()
+    # foreground-hint warnings are about degenerate full-foreground masks, not object-size/border/body-part heuristics
+    wf_ok = RS.hint_warnings({"source": "foreground_hint", "label": "foreground",
+                              "metrics": {"area_frac": 0.85, "screen_frac": 0.15, "border_touch": 0.85}}, 7, 0, 9)
+    wf_small = RS.hint_warnings({"source": "foreground_hint", "label": "foreground",
+                                 "metrics": {"area_frac": 0.01, "screen_frac": 0.99}}, 7, 0, 9)
+    wf_full = RS.hint_warnings({"source": "foreground_hint", "label": "foreground",
+                                "metrics": {"area_frac": 0.995, "screen_frac": 0.0}}, 7, 0, 9)
+    check("B19 foreground hint warnings: normal full-foreground mask is clean (no border/area false alarm); degenerate tiny/whole-frame masks warn",
+          not wf_ok and any("almost nothing" in w.lower() for w in wf_small)
+          and any("whole frame" in w.lower() or "no blue/green screen" in w.lower() for w in wf_full),
+          "ok=%s small=%s full=%s" % (wf_ok, wf_small, wf_full))
     fails = [c for c in checks if not c[1]]
     RES.write_text(("PASS" if not fails else "FAIL") + "\n" + "\n".join(
         ("PASS " if ok else "FAIL ") + n + " - " + d for n, ok, d in checks) + "\n", encoding="utf-8")

@@ -573,6 +573,7 @@ def _detect_green_screen(rgb_u8):
         best = max(cands, key=_rank)
         base = {k: v for k, v in best.items() if not k.startswith("_")}
         if best["detected"]:
+            base["profile"] = str(best.get("_profile") or "general")
             return _empty_chroma_info(green_screen=True, **base)
         base["key"] = None
         base["detected"] = False
@@ -581,6 +582,185 @@ def _detect_green_screen(rgb_u8):
         return _empty_chroma_info(**base)
     except Exception:
         return _empty_chroma_info()
+
+
+# ---------------------------------------------------------------- foreground hint
+def _label_components_map(mask_bool):
+    """4-connected component labels + stats (area, touch border) using row runs (fast in pure numpy)."""
+    h, w = mask_bool.shape
+    runs = _row_runs(mask_bool)
+    n = len(runs)
+    if n == 0:
+        return np.full((h, w), -1, dtype=np.int32), []
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    rows = {}
+    for i, (y, _s, _e) in enumerate(runs):
+        rows.setdefault(y, []).append(i)
+
+    def union(i, j):
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    for y, ids in rows.items():
+        if y + 1 not in rows:
+            continue
+        for i in ids:
+            _, s1, e1 = runs[i]
+            for j in rows[y + 1]:
+                _, s2, e2 = runs[j]
+                if s1 < e2 and s2 < e1:
+                    union(i, j)
+    root_to_idx = {}
+    comps = []
+    run_comp = [0] * n
+    for i, (y, s, e) in enumerate(runs):
+        r = find(i)
+        ci = root_to_idx.get(r)
+        if ci is None:
+            ci = len(comps)
+            root_to_idx[r] = ci
+            comps.append({"area": 0, "touch": False})
+        run_comp[i] = ci
+        c = comps[ci]
+        c["area"] += int(e - s)
+        if y == 0 or y == h - 1 or s == 0 or e == w:
+            c["touch"] = True
+    lab = np.full((h, w), -1, dtype=np.int32)
+    for i, (y, s, e) in enumerate(runs):
+        lab[y, s:e] = run_comp[i]
+    return lab, comps
+
+
+def _foreground_hint_mask(rgb_u8, sam_masks=None):
+    """Rough full-foreground hint for chroma keying: everything that is not the blue/green backdrop.
+
+    Uses the same screen-colour detector as the chroma hint (so it agrees on the key/screen colour), but treats the
+    screen colour as a *foreground object mask* first:
+      * keeps only the main backdrop component(s) as screen (smaller screen-coloured components such as a blue-screen
+        reflection on a door are restored to foreground);
+      * unions object-like SAM proposals that are not mostly backdrop, protecting screen-coloured reflections inside
+        real foreground objects (door, character, props).
+    Returns (foreground_bool_fullres, meta dict).
+    """
+    h, w = rgb_u8.shape[:2]
+    info = _detect_green_screen(rgb_u8)
+    if not info.get("green_screen"):
+        return np.ones((h, w), dtype=bool), {
+            "foreground_frac": 1.0, "screen_frac": 0.0, "chroma_foreground_frac": 1.0,
+            "reflection_fixed_frac": 0.0, "sam_protected_frac": 0.0, "profile": "none",
+            "screen_key": None, "components": 0, "screen_components": 0,
+        }
+    sc = min(1.0, 640.0 / float(max(h, w)))
+    if sc < 0.999:
+        im = Image.fromarray(rgb_u8).resize(
+            (max(16, int(round(w * sc))), max(16, int(round(h * sc)))), Image.BILINEAR)
+        a = np.asarray(im, dtype=np.float32) / 255.0
+    else:
+        a = rgb_u8.astype(np.float32) / 255.0
+    hh, ww = a.shape[:2]
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    mx = a.max(axis=2)
+    mn = a.min(axis=2)
+    delta = mx - mn
+    sat = np.where(mx > 1e-4, delta / (mx + 1e-4), 0.0)
+    val = mx
+    hue = np.zeros_like(mx)
+    nz = delta > 1e-4
+    rm = nz & (mx == r)
+    gm = nz & (mx == g) & ~rm
+    bm = nz & (mx == b) & ~rm & ~gm
+    with np.errstate(divide="ignore", invalid="ignore"):
+        hue[rm] = ((g[rm] - b[rm]) / delta[rm]) % 6.0
+        hue[gm] = ((b[gm] - r[gm]) / delta[gm]) + 2.0
+        hue[bm] = ((r[bm] - g[bm]) / delta[bm]) + 4.0
+    hue *= 60.0
+    valid = val > 0.07
+    vcount = int(valid.sum())
+    sv = sat[valid & (val > 0.12)]
+    sat_p85 = float(np.percentile(sv, 85)) if sv.size else 0.0
+    sat_floor = max(0.075, min(0.20, 0.30 * sat_p85))
+    kind = str(info.get("key") or info.get("candidate_key") or "blue")
+    if kind == "green":
+        hm = (hue >= 62.0) & (hue <= 178.0)
+        ex = g - np.maximum(r, b)
+    else:
+        hm = (hue >= 172.0) & (hue <= 268.0)
+        ex = b - np.maximum(r, g)
+    pale = str(info.get("profile") or "").lower() == "pale"
+    if pale:
+        mk = valid & hm & (sat >= 0.14) & (ex >= 0.04) & (val >= 0.35)
+    else:
+        mk = valid & hm & (sat >= sat_floor) & (ex >= 0.012)
+    mi = Image.fromarray((mk.astype(np.uint8) * 255))
+    mi = mi.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(3))
+    mc = np.asarray(mi) > 127
+    lab, comps = _label_components_map(mc)
+    if not comps:
+        return np.ones((h, w), dtype=bool), {
+            "foreground_frac": 1.0, "screen_frac": 0.0, "chroma_foreground_frac": 1.0,
+            "reflection_fixed_frac": 0.0, "sam_protected_frac": 0.0, "profile": info.get("profile") or "general",
+            "screen_key": kind, "components": 0, "screen_components": 0,
+        }
+    largest = max(int(c["area"]) for c in comps)
+    keep_chroma = [False] * len(comps)
+    keep_backdrop = [False] * len(comps)
+    for idx, c in enumerate(comps):
+        area = int(c["area"])
+        touch = bool(c["touch"])
+        if pale:
+            chroma_cond = (touch and area >= 0.0005 * vcount) or (area >= 0.05 * vcount)
+        else:
+            chroma_cond = touch or (area >= 0.08 * vcount)
+        keep_chroma[idx] = bool(chroma_cond)
+        # true backdrop components are substantial relative to the main screen region; small/medium screen-coloured
+        # patches sitting on foreground objects (reflections) are left out and therefore stay foreground.
+        keep_backdrop[idx] = bool(area >= max(1, int(0.30 * largest)) and (touch or area >= 0.05 * max(1, vcount)))
+    if not any(keep_backdrop):
+        best_i = max(range(len(comps)), key=lambda i: comps[i]["area"])
+        keep_backdrop[best_i] = True
+    chroma_screen_prev = (lab >= 0) & np.array(keep_chroma + [False], dtype=bool)[np.maximum(lab, 0)]
+    backdrop_prev = (lab >= 0) & np.array(keep_backdrop + [False], dtype=bool)[np.maximum(lab, 0)]
+    chroma_screen_full = _resize_bilinear(chroma_screen_prev.astype(np.float32), w, h) > 0.5
+    backdrop_full = _resize_bilinear(backdrop_prev.astype(np.float32), w, h) > 0.5
+    fg = ~backdrop_full
+    sam_protected = np.zeros_like(fg)
+    used_sam = 0
+    for m in (sam_masks or []):
+        if m is None or getattr(m, "shape", None) != fg.shape:
+            continue
+        area = int(m.sum())
+        if area <= 0:
+            continue
+        overlap = float((m & backdrop_full).sum()) / float(area)
+        # an object mask that is mostly the screen backdrop is the background itself -> skip it; objects that only
+        # overlap the backdrop slightly (blue reflections on door/clothing) are unioned into foreground.
+        if overlap <= 0.45:
+            added = m & ~fg
+            fg |= m
+            sam_protected |= added
+            used_sam += 1
+    raw_chroma_fg = ~chroma_screen_full
+    meta = {
+        "foreground_frac": round(float(fg.mean()), 5),
+        "screen_frac": round(float(1.0 - fg.mean()), 5),
+        "chroma_foreground_frac": round(float(raw_chroma_fg.mean()), 5),
+        "reflection_fixed_frac": round(float(np.logical_and(fg, ~raw_chroma_fg).mean()), 5),
+        "sam_protected_frac": round(float(sam_protected.mean()), 5),
+        "profile": str(info.get("profile") or "general"),
+        "screen_key": kind,
+        "components": len(comps),
+        "screen_components": int(sum(1 for x in keep_backdrop if x)),
+        "sam_masks_used": int(used_sam),
+    }
+    return fg, meta
 
 
 # ---------------------------------------------------------------- helper state
@@ -601,6 +781,8 @@ class Analysis:
         self.models_dir = ""
         self.out_dir = ""
         self.seg_counter = 0
+        self.foreground_counter = 0
+        self.foreground_mask = None
         self.img_path = ""
         self.load_ms = 0.0
         self.encoder_ms = 0.0
@@ -859,10 +1041,10 @@ class Analysis:
         cls = self.classify_mask(mask_bool)
         return {"score": round(float(score), 4), "source": source, "metrics": metrics, **cls}
 
-    def propose(self, grid=5, max_n=10):
+    def _proposal_masks(self, grid=5, max_n=10):
+        """Raw SAM grid proposals (cleaned bool masks) shared by object proposals and foreground-hint protection."""
         if self.feats is None:
             raise RuntimeError("analysis helper has no image loaded (call init first)")
-        t0 = time.time()
         grid = max(2, min(8, int(grid)))
         max_n = max(1, min(16, int(max_n)))
         # grid points in the interior 8%..92% (border points mostly produce background masks)
@@ -914,6 +1096,13 @@ class Analysis:
             seen.append((small, m, sc))
         raw.sort(key=lambda r: -r["rank"])
         raw = raw[:max_n]
+        return raw, len(pts)
+
+    def propose(self, grid=5, max_n=10):
+        if self.feats is None:
+            raise RuntimeError("analysis helper has no image loaded (call init first)")
+        t0 = time.time()
+        raw, npts = self._proposal_masks(grid, max_n)
         cands = []
         for i, r in enumerate(raw):
             rel = "cand_%02d.png" % (i + 1)
@@ -923,7 +1112,113 @@ class Analysis:
             rec.update({"id": i + 1, "mask_file": abs_path.replace("\\", "/"), "mask_rel": rel,
                         "prompt_point": [round(float(r["point"][0]), 4), round(float(r["point"][1]), 4)]})
             cands.append(rec)
-        return {"ok": True, "candidates": cands, "proposed_points": len(pts), "elapsed_ms": round((time.time() - t0) * 1000.0, 1)}
+        return {"ok": True, "candidates": cands, "proposed_points": npts, "elapsed_ms": round((time.time() - t0) * 1000.0, 1)}
+
+    def _foreground_record(self, fg, path, rel, meta=None, source="foreground_hint", extra=None):
+        metrics = _mask_metrics(fg, self.rgb_u8)
+        if isinstance(meta, dict):
+            for k in ("foreground_frac", "screen_frac", "chroma_foreground_frac", "reflection_fixed_frac"):
+                if meta.get(k) is not None:
+                    metrics[k] = round(float(meta[k]), 5)
+        rec = {"ok": True, "label": "foreground", "detected_label": "foreground",
+               "detected_category": "foreground", "category": "foreground", "confidence": 1.0, "top": [],
+               "metrics": metrics, "score": 1.0, "source": source,
+               "mask_file": str(path).replace("\\", "/"), "mask_rel": rel,
+               "prompt_point": None, "prompt_points": [],
+               "reflections_fixed_frac": round(float((meta or {}).get("reflection_fixed_frac", 0.0) or 0.0), 5),
+               "screen_frac": round(float((meta or {}).get("screen_frac", 0.0) or 0.0), 5),
+               "foreground_frac": round(float((meta or {}).get("foreground_frac", 1.0) or 1.0), 5)}
+        if extra:
+            rec.update(extra)
+        return rec
+
+    def foreground_hint(self, grid=5, max_n=12):
+        """Build a reviewed rough FULL-FOREGROUND hint (all non-screen foreground, reflections protected)."""
+        if self.feats is None:
+            raise RuntimeError("analysis helper has no image loaded (call init first)")
+        t0 = time.time()
+        raw, _npts = self._proposal_masks(grid, max_n)
+        fg, meta = _foreground_hint_mask(self.rgb_u8, [r["mask"] for r in raw])
+        self.foreground_mask = fg
+        rel = "foreground_hint.png"
+        abs_path = os.path.join(self.out_dir, rel)
+        self._save_mask(fg, abs_path)
+        rec = self._foreground_record(fg, abs_path, rel, meta, source="foreground_hint",
+                                      extra={"sam_proposals": len(raw), "elapsed_ms": round((time.time() - t0) * 1000.0, 1)})
+        rec.update({"ok": True, "mask_file": abs_path.replace("\\", "/"), "mask_rel": rel})
+        return rec
+
+    def foreground_edit(self, base_mask_file=None, point=None, box=None, points=None, mode="add", tag="foreground_edit"):
+        """Add/remove a foreground object region on an existing rough foreground hint (manual correction)."""
+        if self.feats is None:
+            raise RuntimeError("analysis helper has no image loaded (call init first)")
+        t0 = time.time()
+        if base_mask_file and os.path.isfile(base_mask_file):
+            base_im = Image.open(base_mask_file).convert("L")
+            if base_im.size != (self.w, self.h):
+                base_im = base_im.resize((self.w, self.h), Image.NEAREST)
+            base = np.asarray(base_im) > 127
+        elif self.foreground_mask is not None:
+            base = self.foreground_mask.copy()
+        else:
+            raise RuntimeError("No foreground hint mask to edit — generate/analyze the foreground hint first.")
+        pts = []
+        b = None
+        if box is not None:
+            if len(box) != 4:
+                raise RuntimeError("box needs 4 normalized numbers x1,y1,x2,y2")
+            x1, y1, x2, y2 = [float(v) for v in box]
+            x1, x2 = sorted([x1, x2]); y1, y2 = sorted([y1, y2])
+            if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+                raise RuntimeError("box coordinates must satisfy 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1")
+            b = (x1, y1, x2, y2)
+        elif points is not None:
+            for p in points:
+                if len(p) < 2:
+                    raise RuntimeError("each point needs [x, y] or [x, y, label]")
+                x, y = float(p[0]), float(p[1])
+                if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                    raise RuntimeError("point coordinates must be normalized 0..1")
+                lab = p[2] if len(p) > 2 else 1
+                pts.append((x, y, 1 if bool(lab) else 0))
+        elif point is not None:
+            if len(point) != 2:
+                raise RuntimeError("point needs [x,y] normalized")
+            x, y = float(point[0]), float(point[1])
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise RuntimeError("point coordinates must be normalized 0..1")
+            pts = [(x, y, 1)]
+        if not pts and b is None:
+            raise RuntimeError("edit needs a point, box or points list")
+        # Segment the foreground object at the prompt; in foreground-hint mode default to the LARGEST coherent
+        # object mask (whole door/character/prop), not the tight local part under the cursor.
+        raw = self._interactive_raw(points=pts if pts else None, box=b)
+        wh = float(self.w * self.h)
+        viable = []
+        for m_raw, sc in raw:
+            m = _clean_mask(m_raw)
+            area = float(m.sum()) / wh
+            if 0.0005 <= area <= 0.92:
+                viable.append((area, m, float(sc)))
+        if not viable:
+            raise RuntimeError("SAM produced no usable foreground region for this prompt - try a box around the object")
+        _area, obj_mask, _sc = max(viable, key=lambda t: t[0])
+        mode = str(mode or "add").lower()
+        if mode == "remove":
+            out = base & ~obj_mask
+        else:
+            out = base | obj_mask
+        self.foreground_counter += 1
+        rel = "%s_%03d.png" % (tag, self.foreground_counter)
+        abs_path = os.path.join(self.out_dir, rel)
+        self._save_mask(out, abs_path)
+        self.foreground_mask = out
+        meta = {"foreground_frac": float(out.mean()), "screen_frac": float(1.0 - out.mean())}
+        rec = self._foreground_record(out, abs_path, rel, meta, source="foreground_manual",
+                                      extra={"edited": True, "edit_mode": mode})
+        rec.update({"ok": True, "alternatives": [], "mask_file": abs_path.replace("\\", "/"), "mask_rel": rel,
+                    "elapsed_ms": round((time.time() - t0) * 1000.0, 1)})
+        return rec
 
     def segment(self, point=None, box=None, points=None, tag="seg"):
         if self.feats is None:
@@ -1017,6 +1312,12 @@ def serve():
                 resp = st.init_image(req["image"], req["models_dir"], req["out_dir"], bool(req.get("use_cuda", True)))
             elif cmd == "propose":
                 resp = st.propose(req.get("grid", 5), req.get("max", 10))
+            elif cmd == "foreground_hint":
+                resp = st.foreground_hint(req.get("grid", 5), req.get("max", 12))
+            elif cmd == "foreground_edit":
+                resp = st.foreground_edit(base_mask_file=req.get("base_mask_file"), point=req.get("point"),
+                                          box=req.get("box"), points=req.get("points"),
+                                          mode=req.get("mode", "add"), tag=req.get("tag", "foreground_edit"))
             elif cmd == "segment":
                 resp = st.segment(point=req.get("point"), box=req.get("box"), points=req.get("points"), tag=req.get("tag", "seg"))
             elif cmd == "classify":

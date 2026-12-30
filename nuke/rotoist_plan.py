@@ -382,25 +382,15 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
         elif hint == "subject":
             ho = gs.get("hint_object") or selection.get("hint_object") or {}
             mask_rel = str(ho.get("mask_rel") or "analysis/selection/hint_subject.png").replace("\\", "/")
+            # Subject hint is a keying guide (rough full-foreground mask), not an object matte: CorridorKey keys the
+            # screen with the same hint strength as the chroma hint. No ViTMatte object-matte stage.
             p = _base_pipeline()
             p["prompt"] = "maskfile"
             p["hint"] = "subject"
-            if q == "draft":
-                p["refiner"] = "corridorkey"
-                p["hint_quality"] = 0.75
-                p["carry_hint"] = True
-                reason = "chroma screen keying → CorridorKey with automated subject hint (SAM mask hint)"
-            else:
-                p["refiner"] = "vitmatte_ck"
-                p["hint_quality"] = 0.90
-                p["carry_hint"] = True
-                p["hair"] = True
-                p["guided_radius"] = 4
-                p["guided_eps"] = 0.01
-                if q == "hero":
-                    p["vi_model"] = "base"
-                    p["guide"] = True
-                reason = "chroma screen keying → CorridorKey with automated subject hint (ViTMatte → CorridorKey)"
+            p["refiner"] = "corridorkey"
+            p["hint_quality"] = 0.60
+            p["carry_hint"] = True
+            reason = "chroma screen keying → CorridorKey with subject hint (rough full-foreground mask guides keying)"
         else:
             p, reason = _decide_object({"label": gs.get("key", "green_screen"), "category": "green_screen"}, q, ck_available, frame_count)
             p["hint"] = "none"
