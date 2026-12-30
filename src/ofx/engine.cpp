@@ -214,8 +214,8 @@ MaskF promptMask(ModelSet& ms, const JobSpec& spec, const ImageF& img, const std
     }
     if (spec.promptType == "none")
         throw std::runtime_error("Prompt 'None (CK green screen)' has no SAM mask — use Source = Image sequence with Refiner mode = CorridorKey (CorridorKey refiner needs sequence mode)");
-    if (spec.promptType == "autohint")
-        throw std::runtime_error("Prompt 'Auto chroma hint' has no SAM mask — use Source = Image sequence with Refiner mode = CorridorKey");
+    if (spec.promptType == "autohint" || spec.promptType == "fg_hint")
+        throw std::runtime_error("Prompt 'Auto chroma hint' / 'Foreground hint' has no SAM mask - use Source = Image sequence with Refiner mode = CorridorKey");
     if (spec.promptType == "objects")
         throw std::runtime_error("internal: promptMask called for a multi-object prompt (use the Objects list in sequence mode)");
     throw std::runtime_error("unsupported prompt type: " + spec.promptType);
@@ -424,6 +424,9 @@ ResolvedJob resolveJob(const JobSpec& specIn) {
     } else if (spec.promptType == "autohint") {
         if (spec.refiner != "corridorkey")
             throw std::runtime_error("Prompt 'Auto chroma hint' needs Refiner mode = CorridorKey (automatic chroma hint is only for CorridorKey screen keying)");
+    } else if (spec.promptType == "fg_hint") {
+        if (spec.refiner != "corridorkey")
+            throw std::runtime_error("Prompt 'Foreground hint' needs Refiner mode = CorridorKey (per-frame foreground hint is only for CorridorKey screen keying)");
     } else if (spec.promptType == "objects") {
         // validated above
     } else {
@@ -570,7 +573,7 @@ static void writeManifest(const ResolvedJob& rj, const JobResult& res, const std
       << "\", \"frame_offset\": " << s.frameOffset << ", \"overwrite\": " << (s.overwrite ? "true" : "false") << "},\n";
     if (res.ckUsed) {
         f << "  \"corridorkey\": {\"backend\": \"" << jsonEsc(s.ckBackend) << "\", \"hint_quality\": " << s.ckHintQuality << ", \"carry_hint\": " << (s.ckCarryHint ? "true" : "false")
-          << ", \"hint_frames\": " << (s.promptType == "none" ? "false" : "true") << ", \"hint_from\": \"" << (s.promptType == "autohint" ? "auto-chroma" : (s.refiner == "vitmatte_ck" ? "vitmatte" : (s.promptType == "none" ? "none" : "sam-mask"))) << "\""
+          << ", \"hint_frames\": " << (s.promptType == "none" ? "false" : "true") << ", \"hint_from\": \"" << (s.promptType == "autohint" ? "auto-chroma" : (s.promptType == "fg_hint" ? "foreground" : (s.refiner == "vitmatte_ck" ? "vitmatte" : (s.promptType == "none" ? "none" : "sam-mask")))) << "\""
           << ", \"despill\": " << s.ckDespill << ", \"cutout\": " << (res.ckCutout ? "true" : "false")
           << ", \"elapsed_s\": " << res.ckElapsedS << ", \"load_ms\": " << res.ckLoadMs << ", \"peak_alloc_mb\": " << res.ckPeakAllocMB
           << ", \"peak_reserved_mb\": " << res.ckPeakReservedMB << ", \"hann_chunk\": " << res.ckChunk << ", \"hann_stride\": " << res.ckStride
@@ -850,6 +853,62 @@ static void stageAutoChromaHints(const ResolvedJob& rj, const JobSpec& spec, con
     writeStagingMarker(dir, N);
 }
 
+// Per-frame rough FULL-FOREGROUND hint for CorridorKey keying: only the main screen backdrop is background; smaller
+// screen-coloured components on foreground objects (reflections on door/set) stay foreground. No SAM mask tracking:
+// a full-foreground mask is not a single object and SAM 3.1 tracking loses it across the shot (empty hints).
+static void stageForegroundHints(const ResolvedJob& rj, const JobSpec& spec, const ReadOptions& ro,
+                                 const std::function<void(const std::string&, double)>& report,
+                                 const std::function<void(const std::string&)>& log,
+                                 const CancelFn& cancelled) {
+    (void)spec; (void)ro;
+    const int N = (int)rj.seq.frames.size();
+    const std::string dir = (fs::path(rj.jobDir) / "ck" / "hint").generic_string();
+    if (stagingComplete(dir, "hint", N, kCkHintStageVersion)) {
+        log("CorridorKey staging: foreground hint frames already staged");
+        report("Foreground hint: frames already staged", 1.0);
+        return;
+    }
+    prepareStageDir(dir, kCkHintStageVersion, "CorridorKey foreground hints", log);
+    const std::string plateDir = (fs::path(rj.jobDir) / "ck" / "plate").generic_string();
+    int nDet = 0, reused = 0, computed = 0;
+    for (int i = 0; i < N; ++i) {
+        throwIfCancelled(cancelled);
+        char b[64]; std::snprintf(b, sizeof b, "hint.%06d.exr", i);
+        const std::string path = (fs::path(dir) / b).generic_string();
+        if (fileExists(path)) {
+            ++reused;
+            report("Foreground hint: frame " + std::to_string(rj.seq.frames[(size_t)i]) + " cached (" + std::to_string(i + 1) + "/" + std::to_string(N) + ")", (double)(i + 1) / (double)N);
+            continue;
+        }
+        report("Foreground hint: frame " + std::to_string(rj.seq.frames[(size_t)i]) + " (" + std::to_string(i + 1) + "/" + std::to_string(N) + ")", (double)i / (double)N);
+        char pb[64]; std::snprintf(pb, sizeof pb, "plate.%06d.exr", i);
+        const std::string pp = (fs::path(plateDir) / pb).generic_string();
+        ImageF img = readImage(pp, ReadOptions{});   // staged plate is scene-linear EXR -> readImage gives display sRGB
+        throwIfCancelled(cancelled);
+        std::vector<float> hint;
+        ChromaInfo ci = buildForegroundHint(img.rgb.data(), img.w, img.h, hint);
+        throwIfCancelled(cancelled);
+        if (ci.detected) ++nDet;
+        {
+            char lb[220];
+            if (ci.detected) {
+                std::snprintf(lb, sizeof lb, "foreground hint frame %d: key=%s screen coverage=%d%% (reflections kept foreground)",
+                              rj.seq.frames[(size_t)i], ci.key.c_str(), (int)std::lround(ci.fraction * 100.0));
+            } else {
+                std::snprintf(lb, sizeof lb, "foreground hint frame %d: no screen (all-foreground hint)", rj.seq.frames[(size_t)i]);
+            }
+            log(lb);
+        }
+        WriteOptions wo; wo.bits = 16; wo.gray_channel = "Y";
+        writeAtomicGrayOpts(path, img.w, img.h, hint, wo);
+        ++computed;
+        report("Foreground hint: frame " + std::to_string(rj.seq.frames[(size_t)i]) + " done (" + std::to_string(i + 1) + "/" + std::to_string(N) + ")", (double)(i + 1) / (double)N);
+    }
+    log("foreground hint: " + std::to_string(nDet) + "/" + std::to_string(N) + " frame(s) with a detected screen colour (" +
+        std::to_string(computed) + " computed, " + std::to_string(reused) + " reused)");
+    writeStagingMarker(dir, N);
+}
+
 // System-wide GPU memory in MB via NVML (nvml.dll ships with the NVIDIA driver). NOTE: cudaMemGetInfo inside a
 // Nuke process did not see other processes' VRAM on this WDDM system, so NVML is used. Returns false when unavailable.
 static bool gpuMemInfoMB(double& freeMB, double& totalMB) {
@@ -1090,11 +1149,13 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
         const bool doExport = !rj.outPattern.empty();
         const bool useCk = refinerNeedsCk(spec);
         const bool autoHint = (spec.promptType == "autohint");
-        const bool noPrompt = (spec.promptType == "none" || autoHint);
+        const bool fgHint = (spec.promptType == "fg_hint");
+        const bool perFrameHint = autoHint || fgHint;
+        const bool noPrompt = (spec.promptType == "none" || perFrameHint);
         const bool multi = (spec.promptType == "objects");
         const bool multiMaskStage = multi && seq.frames.size() > 1;   // tracker reuse only matters for several frames
         res.objects = multi ? (int)spec.objects.size() : 0;
-        const double totalUnits = ((!noPrompt || autoHint) ? (double)N : 0.0) + (double)N + (doExport ? (double)N : 0.0);
+        const double totalUnits = ((!noPrompt || perFrameHint) ? (double)N : 0.0) + (double)N + (doExport ? (double)N : 0.0);
         double doneUnits = 0.0;
 
         auto report = [&](const std::string& phase) {
@@ -1134,6 +1195,8 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
 
         if (autoHint) {
             log("prompt: autohint (CorridorKey auto chroma hint — no SAM mask stage; rough foreground hint computed per frame)");
+        } else if (fgHint) {
+            log("prompt: fg_hint (CorridorKey per-frame rough FULL-FOREGROUND hint — no SAM mask tracking; main screen backdrop removed, reflections kept foreground)");
         } else if (noPrompt) {
             log("prompt: none (CorridorKey green-screen mode — no SAM hints, no mask stage)");
         } else {
@@ -1348,8 +1411,8 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
             } else {
                 const bool withHint = (spec.promptType != "none");
                 const double plateW = 0.05;
-                const double hintW = withHint ? (autoHint ? (1.0 - plateW) : 0.55) : 0.0;
-                const double ckBase = autoHint ? 0.0 : (withHint ? (plateW + hintW) : plateW);
+                const double hintW = withHint ? (perFrameHint ? (1.0 - plateW) : 0.55) : 0.0;
+                const double ckBase = perFrameHint ? 0.0 : (withHint ? (plateW + hintW) : plateW);
                 const double ckSpan = 1.0 - ckBase;
                 auto mapReport = [&](double base, double span) {
                     return [&, base, span](const std::string& s, double frac) {
@@ -1361,6 +1424,9 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
                 if (withHint) {
                     if (autoHint) {
                         stageAutoChromaHints(rj, spec, ro, mapReport(plateW, 1.0 - plateW), log, cancelFn);
+                        doneUnits += (double)N;
+                    } else if (fgHint) {
+                        stageForegroundHints(rj, spec, ro, mapReport(plateW, 1.0 - plateW), log, cancelFn);
                         doneUnits += (double)N;
                     } else {
                         stageCkHints(rj, spec, ms, ro, mapReport(plateW, hintW), log, cancelFn);
@@ -1400,7 +1466,7 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
                     std::snprintf(b, sizeof b, "CorridorKey: done in %.2f s (load %.1f s%s, peak %.0f MB alloc / %.0f MB reserved, hann %d/%d low_vram=%d, %d frames, hints %s, cutout %s)",
                                   cr.elapsedS, cr.loadMs / 1000.0, cr.loadedAlready ? " reusing loaded model" : "", cr.peakAllocMB, cr.peakReservedMB,
                                   cr.effChunk, cr.effStride, cr.effLowVram ? 1 : 0, cr.frameCount,
-                                  autoHint ? "auto-chroma" : (withHint ? (spec.refiner == "vitmatte_ck" ? "vitmatte" : (multi ? "sam (union)" : "sam")) : "none"), cj.cutout ? "on" : "off");
+                                  autoHint ? "auto-chroma" : (fgHint ? "foreground" : (withHint ? (spec.refiner == "vitmatte_ck" ? "vitmatte" : (multi ? "sam (union)" : "sam")) : "none")), cj.cutout ? "on" : "off");
                     log(b);
                 }
                 if (cr.alphaDir.empty()) throw std::runtime_error("CorridorKey finished without an alpha output folder");

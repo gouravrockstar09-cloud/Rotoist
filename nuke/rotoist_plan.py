@@ -385,12 +385,12 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
             # Subject hint is a keying guide (rough full-foreground mask), not an object matte: CorridorKey keys the
             # screen with the same hint strength as the chroma hint. No ViTMatte object-matte stage.
             p = _base_pipeline()
-            p["prompt"] = "maskfile"
+            p["prompt"] = "fg_hint"
             p["hint"] = "subject"
             p["refiner"] = "corridorkey"
             p["hint_quality"] = 0.60
             p["carry_hint"] = True
-            reason = "chroma screen keying → CorridorKey with subject hint (rough full-foreground mask guides keying)"
+            reason = "chroma screen keying → CorridorKey with per-frame rough full-foreground hint (reflections kept foreground)"
         else:
             p, reason = _decide_object({"label": gs.get("key", "green_screen"), "category": "green_screen"}, q, ck_available, frame_count)
             p["hint"] = "none"

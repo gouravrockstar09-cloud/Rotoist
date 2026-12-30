@@ -1725,7 +1725,19 @@ def _configure_engine(node, cache, plan, obj, first, last, ref_frame, pipeline=N
             _set_eng(eng, "Hint_quality", float(p.get("hint_quality", 0.60)))
             _set_eng(eng, "Carry_hint", bool(p.get("carry_hint", True)))
             _set_eng(eng, "Window", "Auto"); _set_eng(eng, "Low_VRAM", "Auto"); _set_eng(eng, "Internal_resolution", 1.0)
-        elif hint == "subject" or prompt_val == "maskfile":
+        elif hint == "subject" or prompt_val == "fg_hint":
+            # Per-frame rough full-foreground keying hint computed by the engine from each plate frame
+            # (screen backdrop removed, screen-colour reflections on foreground objects kept). No SAM mask tracking.
+            mask_abs = cache + "/" + str(obj.get("mask_rel", "")).lstrip("/")
+            if not os.path.isfile(mask_abs):
+                raise RuntimeError("Subject hint preview mask missing: %s (press Run Rotoist again or re-open Select objects.)" % mask_abs)
+            _set_eng(eng, "Prompt", "Foreground hint (CK)")
+            _set_eng(eng, "Refiner_mode", "CorridorKey")
+            _set_eng(eng, "Hint_quality", float(p.get("hint_quality", 0.60)))
+            _set_eng(eng, "Carry_hint", bool(p.get("carry_hint", True)))
+            _set_eng(eng, "Window", "Auto"); _set_eng(eng, "Low_VRAM", "Auto")
+            _set_eng(eng, "Internal_resolution", float(p.get("ck_internal", 1.0)))
+        elif prompt_val == "maskfile":
             mask_abs = cache + "/" + str(obj.get("mask_rel", "")).lstrip("/")
             if not os.path.isfile(mask_abs):
                 raise RuntimeError("Auto subject hint mask missing: %s (press Run Rotoist again or re-open Select objects.)" % mask_abs)

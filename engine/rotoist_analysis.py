@@ -1133,18 +1133,17 @@ class Analysis:
         return rec
 
     def foreground_hint(self, grid=5, max_n=12):
-        """Build a reviewed rough FULL-FOREGROUND hint (all non-screen foreground, reflections protected)."""
+        """Build a preview of the per-frame rough FULL-FOREGROUND keying hint (same detector as the engine stage)."""
         if self.feats is None:
             raise RuntimeError("analysis helper has no image loaded (call init first)")
         t0 = time.time()
-        raw, _npts = self._proposal_masks(grid, max_n)
-        fg, meta = _foreground_hint_mask(self.rgb_u8, [r["mask"] for r in raw])
+        fg, meta = _foreground_hint_mask(self.rgb_u8, None)
         self.foreground_mask = fg
         rel = "foreground_hint.png"
         abs_path = os.path.join(self.out_dir, rel)
         self._save_mask(fg, abs_path)
         rec = self._foreground_record(fg, abs_path, rel, meta, source="foreground_hint",
-                                      extra={"sam_proposals": len(raw), "elapsed_ms": round((time.time() - t0) * 1000.0, 1)})
+                                      extra={"sam_proposals": 0, "elapsed_ms": round((time.time() - t0) * 1000.0, 1)})
         rec.update({"ok": True, "mask_file": abs_path.replace("\\", "/"), "mask_rel": rel})
         return rec
 

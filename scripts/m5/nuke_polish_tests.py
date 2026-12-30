@@ -760,12 +760,12 @@ def test_keying_hints_and_range():
     plr = ((pjr.get("objects") or [{}])[0].get("pipeline") or {})
     g["quality"].setValue("Standard")
     rotoist_simple.knob_changed(g, g.knob("quality"))
-    check("CK9a subject hint plans as pure CorridorKey keying (maskfile + CorridorKey hint_quality 0.60, no ViTMatte object matte) for Standard and Rough (Combined only)",
-          (sel.get("green_screen") or {}).get("hint") == "subject" and pl.get("hint") == "subject" and pl.get("prompt") == "maskfile"
+    check("CK9a subject hint plans as pure CorridorKey keying (per-frame foreground hint + CorridorKey hint_quality 0.60, no SAM tracking / ViTMatte object matte) for Standard and Rough (Combined only)",
+          (sel.get("green_screen") or {}).get("hint") == "subject" and pl.get("hint") == "subject" and pl.get("prompt") == "fg_hint"
           and pl.get("refiner") == "corridorkey" and abs(float(pl.get("hint_quality", 0.0)) - 0.60) < 1e-6
           and not pl.get("hair") and not pl.get("guide")
           and o.get("pipeline_label") == "CorridorKey (auto subject hint)"
-          and plr.get("refiner") == "corridorkey" and plr.get("prompt") == "maskfile" and abs(float(plr.get("hint_quality", 0.0)) - 0.60) < 1e-6,
+          and plr.get("refiner") == "corridorkey" and plr.get("prompt") == "fg_hint" and abs(float(plr.get("hint_quality", 0.0)) - 0.60) < 1e-6,
           "std=%s/%s/%.2f | rough=%s/%s/%.2f" % (pl.get("prompt"), pl.get("refiner"), float(pl.get("hint_quality", 0)), plr.get("prompt"), plr.get("refiner"), float(plr.get("hint_quality", 0))))
     t0 = time.time()
     st = rotoist_simple.run(g)
@@ -781,22 +781,23 @@ def test_keying_hints_and_range():
     ck0 = ((vck[0].get("corridorkey") or {}) if vck else {})
     vlogs = sorted(glob.glob(cache + "/work/engine_cache/jobs/*/log.txt"))
     vlog = open(vlogs[0], encoding="utf-8", errors="replace").read() if vlogs else ""
-    check("CK9b Standard run builds rough full-foreground subject hint, saves hint_subject.png, runs CorridorKey keying with SAM hint frames (no ViTMatte) and writes combined EXRs",
+    check("CK9b Standard run builds rough full-foreground preview hint, saves hint_subject.png, runs CorridorKey keying with per-frame foreground hint frames (no SAM tracking / ViTMatte) and writes combined EXRs",
           str(st).startswith("done:") and os.path.isfile(hmask) and ho.get("label") == "foreground"
           and ho.get("source") == "foreground_hint" and ho.get("category") == "foreground"
           and str((sel2.get("green_screen") or {}).get("key") or "") in ("green", "blue")
-          and pl2.get("refiner") == "corridorkey" and str((pj2.get("objects") or [{}])[0].get("mask_rel")) == "analysis/selection/hint_subject.png"
+          and pl2.get("refiner") == "corridorkey" and pl2.get("prompt") == "fg_hint"
+          and str((pj2.get("objects") or [{}])[0].get("mask_rel")) == "analysis/selection/hint_subject.png"
           and files == ["subject_hint_standard.0000.exr", "subject_hint_standard.0001.exr"] and len(vck) == 1
-          and ck0.get("hint_from") == "sam-mask" and ck0.get("hint_frames") is True
+          and ck0.get("hint_from") == "foreground" and ck0.get("hint_frames") is True
           and abs(float(ck0.get("hint_quality", 0.0)) - 0.60) < 1e-6
-          and "released SAM 3.1 session before refine/hint stage" in vlog
-          and "CorridorKey hint (SAM mask): frame" in vlog
+          and "foreground hint frame" in vlog
+          and "prompt: fg_hint" in vlog
           and "CorridorKey hint (ViTMatte)" not in vlog
           and ho.get("confirmed") is True and int(ho.get("frame", -1)) == int(sel2.get("reference_frame", -2))
           and ("keying range" not in str(st)),   # all frames detected -> no skipped frames note
-          "%.1fs | %s | hint=%s (%s) | files=%s | hint_from=%s | sam_release=%s | seed=%s/%s" % (
+          "%.1fs | %s | hint=%s (%s) | files=%s | hint_from=%s | fg_hint=%s | seed=%s/%s" % (
               el, str(st)[:100], ho.get("label"), ho.get("category"), files, ck0.get("hint_from"),
-              "released SAM 3.1 session before refine/hint stage" in vlog, ho.get("frame"), ho.get("confirmed")))
+              "foreground hint frame" in vlog, ho.get("frame"), ho.get("confirmed")))
     # seed lock: changing the Viewer frame must NOT silently re-detect a new subject hint on rerun
     mask_before = open(hmask, "rb").read() if os.path.isfile(hmask) else b""
     log_path = cache + "/logs/rotoist_simple.log"

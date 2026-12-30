@@ -459,4 +459,54 @@ ChromaInfo buildChromaHint(const float* rgb, int w, int h, std::vector<float>& h
     return info;
 }
 
+ChromaInfo buildForegroundHint(const float* rgb, int w, int h, std::vector<float>& hint) {
+    FrameAnalysis fa = analyzeFrame(rgb, w, h);
+    const ChromaInfo& info = fa.info;
+    hint.assign((size_t)w * h, 1.0f);
+    if (!info.detected) return info;
+    const int ww = fa.pw, hh = fa.ph;
+    const size_t n = (size_t)ww * hh;
+    const std::string& kind = info.key;
+    const bool pale = fa.hintPale;
+    std::vector<uint8_t> mk(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        if (!fa.valid[i]) continue;
+        float hue = fa.hue[i];
+        bool hm; float ex;
+        if (kind == "green") { hm = (hue >= 62.0f && hue <= 178.0f); ex = fa.g[i] - std::max(fa.r[i], fa.b[i]); }
+        else { hm = (hue >= 172.0f && hue <= 268.0f); ex = fa.b[i] - std::max(fa.r[i], fa.g[i]); }
+        if (pale) {
+            if (hm && fa.sat[i] >= 0.14f && ex >= 0.04f && fa.val[i] >= 0.35f) mk[i] = 1;
+        } else {
+            if (hm && fa.sat[i] >= fa.satFloor && ex >= 0.012f) mk[i] = 1;
+        }
+    }
+    std::vector<uint8_t> mc;
+    morphMask(mk, mc, ww, hh);
+    std::vector<int> label;
+    std::vector<Comp> comps = labelComponents(mc, ww, hh, &label);
+    if (comps.empty()) return info;
+    int largest = 0;
+    for (const Comp& cp : comps) if (cp.area > largest) largest = cp.area;
+    std::vector<uint8_t> keep(comps.size(), 0);
+    const int minArea = std::max(1, (int)std::lround(0.30 * (double)largest));
+    const int touchMin = std::max(1, (int)std::lround(0.05 * (double)std::max(1, fa.vcount)));
+    bool anyKeep = false;
+    for (size_t k = 0; k < comps.size(); ++k) {
+        const Comp& cp = comps[k];
+        if (cp.area >= minArea && (cp.touch || cp.area >= touchMin)) { keep[k] = 1; anyKeep = true; }
+    }
+    if (!anyKeep) {
+        for (size_t k = 0; k < comps.size(); ++k) if (comps[k].area == largest) { keep[k] = 1; break; }
+    }
+    std::vector<float> fg(n, 1.0f);
+    for (size_t i = 0; i < n; ++i) {
+        if (mc[i] && label[i] >= 0 && keep[(size_t)label[i]]) fg[i] = 0.0f;
+    }
+    std::vector<float> up = resizeBilinear(fg.data(), ww, hh, 1, w, h);
+    hint.swap(up);
+    for (float& v : hint) v = clamp01(v);
+    return info;
+}
+
 } // namespace rotoist

@@ -196,6 +196,45 @@ def main():
           and data.get("key") == "blue" and hint_ok,
           "rc=%s cpp=%s py=%s range=%s..%s key=%s | %s" % (rc, det_c, py_det, kr_c.get("first"), kr_c.get("last"),
                                                           data.get("key"), hint_detail))
+    # CH8: native C++ per-frame FULL-FOREGROUND hint: blue reflection on foreground door stays foreground; no-screen frame is all foreground
+    fgseq = os.path.join(M5, "fg_cli_seq")
+    fghint = os.path.join(M5, "fg_cli_hint")
+    for d in (fgseq, fghint):
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, exist_ok=True)
+    for f in range(3):
+        a = np.zeros((360, 640, 3), dtype=np.float32)
+        if f == 0:
+            a[:] = [0.47, 0.43, 0.40]                    # no screen -> all foreground
+        else:
+            a[:] = [25 / 255.0, 90 / 255.0, 220 / 255.0] # blue screen backdrop
+            a[:, 0:260] = [120 / 255.0, 82 / 255.0, 50 / 255.0]      # foreground door
+            a[100:221, 0:101] = [25 / 255.0, 90 / 255.0, 220 / 255.0] # blue-screen reflection on the door
+            yy3, xx3 = np.mgrid[0:360, 0:640]
+            body3 = ((xx3 - 420) / 100.0) ** 2 + ((yy3 - 210) / 130.0) ** 2 <= 1
+            a[body3] = [180 / 255.0, 140 / 255.0, 110 / 255.0]       # foreground character
+        Image.fromarray(_u8(a)).save(os.path.join(fgseq, "f.%04d.png" % f))
+    rr8 = subprocess.run([cli, "scan-chroma", "--sequence", os.path.join(fgseq, "f.%04d.png"),
+                          "--first", "0", "--last", "2", "--foreground-hint-out", os.path.join(fghint, "fg.####.png")],
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    def _fg_hint(f):
+        im = Image.open(os.path.join(fghint, "fg.%04d.png" % f))
+        arr = np.asarray(im).astype(np.float32)
+        return arr / (65535.0 if arr.max() > 255 else 255.0)
+    try:
+        fh0 = _fg_hint(0); fh1 = _fg_hint(1); fh2 = _fg_hint(2)
+        fg_ok = (float(fh0.mean()) > 0.999 and float(fh1[5:20, 600:635].mean()) < 0.05
+                 and float(fh1[150:170, 30:80].mean()) > 0.95     # reflection stays foreground
+                 and float(fh1[150:170, 180:240].mean()) > 0.95   # door foreground
+                 and float(fh2[195:225, 405:435].mean()) > 0.95)  # character foreground
+        fg_detail = "f0=%.3f screen=%.3f refl=%.3f door=%.3f char=%.3f" % (
+            float(fh0.mean()), float(fh1[5:20, 600:635].mean()), float(fh1[150:170, 30:80].mean()),
+            float(fh1[150:170, 180:240].mean()), float(fh2[195:225, 405:435].mean()))
+    except Exception as exc:
+        fg_ok = False
+        fg_detail = "foreground hint read error: %s" % exc
+    check("CH8 C++ per-frame full-foreground hint: no-screen frame all foreground; blue reflection on door stays foreground while screen backdrop is removed",
+          rr8.returncode == 0 and fg_ok, "rc=%s | %s" % (rr8.returncode, fg_detail))
 
     # ---- auto-tune configuration
     ch = obj("character", "character", 2.9, 0.04, 0.03)

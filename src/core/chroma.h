@@ -40,4 +40,10 @@ ChromaInfo detectChromaScreen(const float* rgb, int w, int h);
 // >= 8% general), softened (3x3) and bilinearly upsampled to full resolution. Returns the frame's info.
 ChromaInfo buildChromaHint(const float* rgb, int w, int h, std::vector<float>& hint);
 
+// Build a per-frame rough FULL-FOREGROUND CorridorKey keying hint (1 = keep all non-screen foreground, 0 = screen).
+// Unlike buildChromaHint (pure screen-colour foreground), only the main screen backdrop component(s) are treated as
+// background; smaller screen-coloured components sitting on foreground objects (e.g. a blue-screen reflection on a
+// door) stay foreground. When no screen is detected the hint is all-foreground (1.0). Never produces an empty hint.
+ChromaInfo buildForegroundHint(const float* rgb, int w, int h, std::vector<float>& hint);
+
 } // namespace rotoist

@@ -280,8 +280,8 @@ static JobSpec readSpec(OfxParamSetHandle ps) {
         s.inputOcioSpace = trimStr(getStr(ps, "Input OCIO space"));
     }
 
-    static const char* prompt[] = {"text", "box", "points", "maskfile", "maskclip", "none", "autohint"};
-    s.promptType = prompt[std::clamp(getInt(ps, "Prompt", 0), 0, 6)];
+    static const char* prompt[] = {"text", "box", "points", "maskfile", "maskclip", "none", "autohint", "fg_hint"};
+    s.promptType = prompt[std::clamp(getInt(ps, "Prompt", 0), 0, 7)];
     s.text = trimStr(getStr(ps, "Text prompt"));
     s.textIndex = std::clamp(getInt(ps, "Text index", 0), 0, 15);
     s.textThreshold = (float)getDbl(ps, "Text score threshold", 0.5);
@@ -787,8 +787,8 @@ static OfxStatus renderClip(OfxImageEffectHandle effect, const std::shared_ptr<I
         gLog.line("clip render: CorridorKey refiner requested in clip mode (unsupported)");
         return kOfxStatFailed;
     }
-    if (spec.promptType == "none" || spec.promptType == "autohint") {
-        setKnobStr(inst->paramSet, "Status", "error: Prompt 'None (CK green screen)' / 'Auto chroma hint' needs Source = Image sequence + Refiner mode = CorridorKey");
+    if (spec.promptType == "none" || spec.promptType == "autohint" || spec.promptType == "fg_hint") {
+        setKnobStr(inst->paramSet, "Status", "error: Prompt 'None (CK green screen)' / 'Auto chroma hint' / 'Foreground hint' needs Source = Image sequence + Refiner mode = CorridorKey");
         return kOfxStatFailed;
     }
     if (!trimStr(spec.objectsSpec).empty()) {
@@ -1148,7 +1148,7 @@ static const std::vector<PD>& paramTable() {
         {"Threads", PT::Int, kPageInput, "ONNX Runtime intra-op CPU threads per session (also used by ORT CPU EP fallback).", 8, 0, "", true, 1, 64},
 
         // ---- Prompts
-        {"Prompt", PT::Choice, kPagePrompts, "Prompt kind for the object: Text (SAM 3 text detector on the reference frame), Box (normalized x1 y1 x2 y2), Points ('x,y,+; x,y,-' normalized, top-left origin), Mask file (image at reference-frame size), Mask clip (second input, clip mode only), None (CK green screen: no SAM hint at all — requires Source = Image sequence and Refiner mode = CorridorKey), Auto chroma hint (CK: automated rough foreground hint computed per frame from the detected screen colour; requires Source = Image sequence and Refiner mode = CorridorKey).", 0, 0, "", false, 0, 0, {"Text", "Box", "Points", "Mask file", "Mask clip", "None (CK green screen)", "Auto chroma hint (CK)"}},
+        {"Prompt", PT::Choice, kPagePrompts, "Prompt kind for the object: Text (SAM 3 text detector on the reference frame), Box (normalized x1 y1 x2 y2), Points ('x,y,+; x,y,-' normalized, top-left origin), Mask file (image at reference-frame size), Mask clip (second input, clip mode only), None (CK green screen: no SAM hint at all - requires Source = Image sequence and Refiner mode = CorridorKey), Auto chroma hint (CK: automated rough foreground hint computed per frame from the detected screen colour; requires Source = Image sequence and Refiner mode = CorridorKey), Foreground hint (CK: per-frame rough FULL-FOREGROUND keying hint; main screen backdrop removed, screen-colour reflections on foreground objects stay foreground; requires Source = Image sequence and Refiner mode = CorridorKey).", 0, 0, "", false, 0, 0, {"Text", "Box", "Points", "Mask file", "Mask clip", "None (CK green screen)", "Auto chroma hint (CK)", "Foreground hint (CK)"}},
         {"Text prompt", PT::Str, kPagePrompts, "Object description for the SAM 3 text detector, e.g. 'person' or 'red car'.", 0, 0, ""},
         {"Text index", PT::Int, kPagePrompts, "Which detection to use when several pass the threshold (0 = highest score).", 0, 0, "", true, 0, 15},
         {"Text score threshold", PT::Double, kPagePrompts, "SAM 3 detection score threshold.", 0, 0.5, "", true, 0.0, 1.0},

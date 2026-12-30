@@ -1404,7 +1404,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             self.lbl_hint_warn.setStyleSheet("color:#ffb86b; padding:2px 0;")
             self.lbl_hint_warn.setVisible(False)
             hfl.addWidget(self.lbl_hint_warn)
-            self.lbl_hint_edit = QtWidgets.QLabel("White = foreground to keep (character, door, props, reflections); black = blue/green screen to remove. Box/Click adds a foreground object region; Shift+click adds, Alt+click removes.")
+            self.lbl_hint_edit = QtWidgets.QLabel("Per-frame foreground hint preview: white = foreground to keep (character, door, props, reflections); black = blue/green screen to remove. Pick another suggested frame / Analyze frame to preview it; the bake computes this rough foreground hint per frame (no object tracking).")
             self.lbl_hint_edit.setWordWrap(True)
             self.lbl_hint_edit.setStyleSheet("color:#9fb3c8;")
             hfl.addWidget(self.lbl_hint_edit)
@@ -1681,8 +1681,8 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
                 self.cand_box.setVisible(False)
             self.obj_table.setEnabled(not gs)
             self.btn_auto.setEnabled(not gs)
-            self.btn_click.setEnabled((not gs) or hint_subject)
-            self.btn_box.setEnabled((not gs) or hint_subject)
+            self.btn_click.setEnabled(not gs)
+            self.btn_box.setEnabled(not gs)
             self.btn_add_cand.setEnabled(not gs)
             self.btn_remove.setEnabled(not gs)
             self.btn_clear.setEnabled(not gs)
@@ -1829,7 +1829,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
                     extra = " (%.1f%% screen-coloured reflection protected as foreground)" % (100.0 * float(m.get("reflection_fixed_frac")))
             except Exception:
                 extra = ""
-            self.lbl_status1.setText("Auto subject hint (full foreground): %s on frame %d%s - review the foreground overlay (character + door + props, blue screen removed)." % (
+            self.lbl_status1.setText("Auto subject hint (full foreground preview): %s on frame %d%s - review the foreground overlay (character + door + props, blue screen removed); the bake computes this per frame." % (
                 ho.get("label", "foreground"), int(ho.get("frame", session.hint_frame)), extra))
             if warnings:
                 self.lbl_hint_warn.setText("Review: " + " ".join(warnings))

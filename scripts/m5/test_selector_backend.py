@@ -200,6 +200,7 @@ def main():
         unsaved_ok = (sel4["reference_frame"] == 5 and sel4["hint_object"]["frame"] == 7
                       and sel4["hint_object"]["confirmed"] is False and pl4.get("hint_frame") == 7
                       and pl4.get("hint_confirmed") is False
+                      and (pl4.get("objects") or [{}])[0].get("pipeline", {}).get("prompt") == "fg_hint"
                       and (pl4.get("objects") or [{}])[0].get("pipeline", {}).get("refiner") == "corridorkey"
                       and abs(float((pl4.get("objects") or [{}])[0].get("pipeline", {}).get("hint_quality", 0.0)) - 0.60) < 1e-6)
         saved4 = s4.save(plan=pl4, quality_label="Best")

@@ -54,7 +54,7 @@ struct JobSpec {
     std::string ocioConfig;                 // OCIO config file ("" = $OCIO); used with inputOcioSpace
     std::string inputOcioSpace;             // non-empty: source values are in this OCIO colour space (overrides inputColorspace)
     // prompt
-    std::string promptType = "text";        // text | box | points | maskfile | maskclip | none (CK green screen) | autohint (CK auto chroma hint) | objects
+    std::string promptType = "text";        // text | box | points | maskfile | maskclip | none (CK green screen) | autohint (CK auto chroma hint) | fg_hint (CK per-frame foreground hint) | objects
     std::string text;
     int textIndex = 0;
     float textThreshold = 0.5f;

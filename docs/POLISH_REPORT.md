@@ -272,3 +272,24 @@ Follow-up from the real chroma-key shot: the chroma hint punched a hole where th
 - `scripts\m5\nuke_polish_tests.py` subset: **15/15 PASS** - CK9a/b/c updated for pure CorridorKey subject-hint keying (`hint_from=sam-mask`, no ViTMatte hint log, seed lock); P9 HC1–HC3 now exercise the ViTMatte hint optimization through the object `ViTMatte → CorridorKey` pipeline (cancel, resume, tile cap).
 - `scripts\m5\nuke_gui_chroma_frame_test.py`: **26/26 PASS** - CF19/20/23 updated for full-foreground hint label/source and CorridorKey 0.60 plan.
 - `scripts\m5\nuke_gui_hint_review_test.py`: **4/4 PASS** - suggested-frame canvas switch + foreground hint label/source, save/reopen, stale-knob fallback.
+### 7.6 Subject hint failure investigation → per-frame full-foreground hint (no SAM tracking)
+
+After baking all keying variants on the real 6054x3192 shot (`no_hint_best`, `chroma_hint_best`, `subject_hint_best`), `no_hint` looked best and `subject_hint` was almost unusable.
+
+**Root cause (job `32e0ca263418cdd0`, 38 frames):** the subject-hint bake used SAM 3.1 mask tracking of the whole 85%-foreground seed mask. A full-foreground mask (door + character + set) is not a single SAM object; tracker scores collapsed from `9.06` at f17 to `0.01` at f36 and `-0.10 (absent)` at f37/f39–f43 and backwards f6/f7. When SAM returns absent the engine writes an all-zero mask, so **8 of 38 hint frames were all-zero** (identical 45 KB hint EXRs on frames 6, 7, 37, 39–43; frame 38 score `0.05` also suspect) — an all-zero hint tells CorridorKey everything is screen/background. Chroma hint is per-frame and never loses frames, but marks the blue reflection on the door as screen (hole); no-hint has neither failure and therefore won.
+
+| Area | Delivery |
+|---|---|
+| Per-frame C++ foreground hint | `src/core/chroma.cpp` adds `buildForegroundHint`: runs the same screen detector, keeps only main backdrop screen component(s) (`area >= 30% of largest` and border-touching / >=5% of valid pixels), treats smaller screen-coloured components (reflections on foreground surfaces) as foreground, returns all-foreground when no screen is detected (never empty). |
+| Engine prompt + staging | New engine prompt `Foreground hint (CK)` (`fg_hint`): no SAM mask stage/tracking, no ViTMatte; `stageForegroundHints` computes the rough foreground hint per staged plate frame (16-bit `ck/hint/hint.%06d.exr`, resumable staging, Cancel-aware, logs `foreground hint frame N: key=... screen coverage=...% (reflections kept foreground)`). Manifest `hint_from = "foreground"`, `hint_frames = true`. |
+| Planner / engine config | Subject hint Rough/Standard/Best plan `prompt=fg_hint`, `refiner=corridorkey`, `hint_quality=0.60`, `carry_hint=true`; `rotoist_simple` sets OFX Prompt `Foreground hint (CK)`. The reviewed seed preview mask (`hint_subject.png`) is still required/confirmed by the GUI gate but is only a preview/QA of the same per-frame foreground detector; bake does not track it. |
+| Review UI | Seed frame / Analyze frame / Re-detect foreground hint preview the per-frame foreground hint at the chosen frame; manual Box/Click paint editing is disabled in keying mode (edits on one frame cannot be propagated across a moving shot without the failed tracker). |
+| CLI test hook | `rotoist_cli scan-chroma --foreground-hint-out <pattern>` writes per-frame C++ foreground hints for parity tests. |
+
+#### 7.6.1 Verification
+
+- Real 38-frame foreground-hint staging (temp cache, real plate read directly/read-only, engine `Foreground hint (CK)`, cancelled when CorridorKey started): **38/38 hint frames** staged in ~38 s, no SAM stage; sampled hint coverage: f6 99.87% foreground, f16 85.0% (reflections protected), f20 89.7%, f26 93.1%, f36 97.5%, f43 99.8%; **zero enclosed holes** on all sampled frames; no empty/absent frames.
+- `scripts\m5\test_progress.py`: **33/33 PASS** - new CH8 checks C++ `buildForegroundHint` on synthetic blue screen + foreground door with blue reflection: no-screen frame all foreground, backdrop removed, reflection/door/character stay foreground.
+- `scripts\m5\test_analysis.py` **17/17**, `test_selector_backend.py` **24/24**, `test_plan.py` **22/22**, `test_combine.py` **4/4**, `test_fetch_models.py` **13/13**.
+- `scripts\m5\nuke_polish_tests.py` subset: **15/15 PASS** - CK9a/b/c updated for `fg_hint`/`hint_from=foreground`/no SAM tracking; P9 HC1–HC3 still cover object `ViTMatte → CorridorKey` cancel/resume/tile cap.
+- GUI tests: `nuke_gui_chroma_frame_test.py` **26/26**, `nuke_gui_hint_review_test.py` **4/4**, `nuke_gui_selector_test.py` **10/10**, `nuke_gui_bake_monitor_test.py` **6/6**.
