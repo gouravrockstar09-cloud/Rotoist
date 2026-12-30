@@ -422,7 +422,15 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
             "keying_variant": vid, "keying_variant_label": kv["label"], "keying_layer": kv["layer"],
             "auto_tune": {"method": "heuristic", "enabled": False, "candidates": []},
         }
-        return {
+        if hint == "subject":
+            ho = gs.get("hint_object") or selection.get("hint_object") or {}
+            if ho.get("frame") is not None:
+                try:
+                    obj_plan["hint_frame"] = int(ho.get("frame"))
+                except Exception:
+                    pass
+            obj_plan["hint_confirmed"] = bool(ho.get("confirmed", False))
+        out_plan = {
             "ok": True, "version": VERSION, "quality": q, "quality_label": QUALITY_LABELS[q],
             "outputs": {"combined": True, "separate": False}, "frame_count": int(frame_count),
             "combined_rel": outrel, "green_screen": True, "hint": hint,
@@ -430,6 +438,15 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
             "combined_label": combined_label, "objects": [obj_plan],
             "ck_passes": 1 if ck_available else 0, "warnings": warnings, "notes": notes,
         }
+        if hint == "subject":
+            ho = gs.get("hint_object") or selection.get("hint_object") or {}
+            if ho.get("frame") is not None:
+                try:
+                    out_plan["hint_frame"] = int(ho.get("frame"))
+                except Exception:
+                    pass
+            out_plan["hint_confirmed"] = bool(ho.get("confirmed", False))
+        return out_plan
 
     objs = list(selection.get("objects") or [])
     if not objs:

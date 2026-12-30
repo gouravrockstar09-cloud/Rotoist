@@ -34,11 +34,11 @@ def check(name, ok, detail=""):
     log(("  [PASS] " if ok else "  [FAIL] ") + name + (" - " + detail if detail else ""))
 
 
-def make_session(cache, image, existing=None, first=0, last=1, render_cb=None):
+def make_session(cache, image, existing=None, first=0, last=1, render_cb=None, ref_frame=None):
     return RS.SelectionSession(
         cache=str(cache), analysis_dir=str(Path(cache) / "analysis"), image_path=str(image),
         models_dir=str(ROOT / "models"), python_exe=sys.executable, helper_script=str(ROOT / "engine" / "rotoist_analysis.py"),
-        ref_frame=first, first=first, last=last, frame_count=max(1, last - first + 1), ck_available=True,
+        ref_frame=(first if ref_frame is None else int(ref_frame)), first=first, last=last, frame_count=max(1, last - first + 1), ck_available=True,
         existing_selection=existing, log_path=str(Path(cache) / "logs" / "analysis_stderr.log"),
         nuke_dir=r"C:/Program Files/Nuke17.1v2", render_reference=render_cb)
 
@@ -158,6 +158,62 @@ def main():
     finally:
         s3.close()
 
+    # ---- hint-review helpers: frame shortlist, warnings, seed separation + persistence
+    hr = OUT / "hint_review"
+    (hr / "analysis").mkdir(parents=True, exist_ok=True)
+    (hr / "analysis" / "keying_range.json").write_text(json.dumps({
+        "node_first": 0, "node_last": 9, "first": 2, "last": 8,
+        "scan": {"frames": [
+            {"frame": 0, "detected": False, "coverage": 0.0}, {"frame": 1, "detected": False, "coverage": 0.0},
+            {"frame": 2, "detected": True, "coverage": 0.12}, {"frame": 3, "detected": True, "coverage": 0.31},
+            {"frame": 4, "detected": True, "coverage": 0.28}, {"frame": 5, "detected": True, "coverage": 0.09},
+            {"frame": 6, "detected": True, "coverage": 0.07}, {"frame": 7, "detected": True, "coverage": 0.05},
+            {"frame": 8, "detected": True, "coverage": 0.04}, {"frame": 9, "detected": False, "coverage": 0.0},
+        ]}}), encoding="utf-8")
+    sugg = RS.suggest_hint_frames(str(hr), 0, 9, 5, max_n=4)
+    s_frames = [x.get("frame") for x in sugg]
+    check("B15 suggest_hint_frames ranks high screen-visibility frames (3/4) ahead of low-coverage frame 7 and keeps the artist's frame 5",
+          3 in s_frames and 5 in s_frames and s_frames.index(3) < s_frames.index(5) if 5 in s_frames else False,
+          "frames=%s" % [(x.get("frame"), x.get("coverage")) for x in sugg])
+    warns_part = RS.hint_warnings({"metrics": {"area_frac": 0.005, "border_touch": 0.3}, "confidence": 0.2,
+                                   "detected_label": "ski mask", "frame": 5}, 5, 0, 9)
+    warns_out = RS.hint_warnings({"metrics": {"area_frac": 0.13, "border_touch": 0.05}, "confidence": 0.7,
+                                  "detected_label": "character", "frame": 11}, 11, 0, 9)
+    check("B16 hint_warnings flags partial/head masks, border clipping, low confidence and out-of-range seed frames",
+          any("partial" in w.lower() or "head/hand" in w.lower() for w in warns_part)
+          and any("border" in w.lower() for w in warns_part)
+          and any("confidence" in w.lower() for w in warns_part)
+          and any("outside the node range" in w.lower() for w in warns_out),
+          "part=%s out=%s" % (warns_part, warns_out))
+    # seed frame (7) stays separate from selection.reference_frame (5); unconfirmed in plan, confirmed on save
+    s4 = make_session(hr, PLATE, first=0, last=9, ref_frame=5)
+    try:
+        s4.set_green_screen(True)
+        s4.set_hint_mode("subject")
+        s4.hint_frame = 7
+        s4.hint_object = {"label": "manual hint", "category": "character", "detected_label": "character", "confidence": 0.8,
+                          "metrics": {"area_frac": 0.2, "bbox": [0.3, 0.1, 0.7, 0.9], "border_touch": 0.05},
+                          "mask_file": str(PLATE), "mask_rel": "analysis/selection/hint_subject.png", "source": "manual_hint"}
+        s4.hint_warnings = []
+        pl4, sel4 = s4.build_plan("Best")
+        unsaved_ok = (sel4["reference_frame"] == 5 and sel4["hint_object"]["frame"] == 7
+                      and sel4["hint_object"]["confirmed"] is False and pl4.get("hint_frame") == 7
+                      and pl4.get("hint_confirmed") is False)
+        saved4 = s4.save(plan=pl4, quality_label="Best")
+        sel_json = json.load(open(hr / "analysis" / "selection" / "selection.json", encoding="utf-8"))
+        s5 = make_session(hr, PLATE, existing=sel_json, first=0, last=9, ref_frame=5)
+        try:
+            reload_ok = (s5.hint_mode == "subject" and s5.hint_frame == 7 and s5.hint_confirmed is True
+                         and (s5.hint_object or {}).get("frame") == 7 and (s5.hint_object or {}).get("confirmed") is True)
+        finally:
+            s5.close()
+        check("B17 hint seed frame persists separately from reference_frame; plan starts unconfirmed and save confirms/reloads it",
+              unsaved_ok and saved4["reference_frame"] == 5 and saved4["hint_object"]["frame"] == 7
+              and saved4["hint_object"]["confirmed"] is True and sel_json["hint_object"]["confirmed"] is True
+              and os.path.isfile(hr / "analysis" / "selection" / "hint_subject.png") and reload_ok,
+              "unsaved=%s saved=%s reload=%s" % (unsaved_ok, saved4.get("hint_object"), reload_ok))
+    finally:
+        s4.close()
     fails = [c for c in checks if not c[1]]
     RES.write_text(("PASS" if not fails else "FAIL") + "\n" + "\n".join(
         ("PASS " if ok else "FAIL ") + n + " - " + d for n, ok, d in checks) + "\n", encoding="utf-8")

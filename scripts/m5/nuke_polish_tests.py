@@ -788,10 +788,31 @@ def test_keying_hints_and_range():
           and ck0.get("hint_from") == "vitmatte" and ck0.get("hint_frames") is True
           and "released SAM 3.1 session before refine/hint stage" in vlog
           and "CorridorKey hint (ViTMatte): frame" in vlog
+          and ho.get("confirmed") is True and int(ho.get("frame", -1)) == int(sel2.get("reference_frame", -2))
           and ("keying range" not in str(st)),   # all frames detected -> no skipped frames note
-          "%.1fs | %s | hint=%s (%s) | files=%s | hint_from=%s | sam_release=%s" % (
+          "%.1fs | %s | hint=%s (%s) | files=%s | hint_from=%s | sam_release=%s | seed=%s/%s" % (
               el, str(st)[:100], ho.get("label"), ho.get("category"), files, ck0.get("hint_from"),
-              "released SAM 3.1 session before refine/hint stage" in vlog))
+              "released SAM 3.1 session before refine/hint stage" in vlog, ho.get("frame"), ho.get("confirmed")))
+    # seed lock: changing the Viewer frame must NOT silently re-detect a new subject hint on rerun
+    mask_before = open(hmask, "rb").read() if os.path.isfile(hmask) else b""
+    log_path = cache + "/logs/rotoist_simple.log"
+    log_before = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+    try:
+        nuke.frame(1)
+    except Exception:
+        pass
+    st3 = rotoist_simple.run(g)
+    sel3 = json.loads(str(g["selection_json"].value() or "{}"))
+    ho3 = sel3.get("hint_object") or {}
+    log_after = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+    new_log = log_after[len(log_before):] if log_after.startswith(log_before) else log_after
+    mask_after = open(hmask, "rb").read() if os.path.isfile(hmask) else b""
+    check("CK9c confirmed hint seed is locked to its frame on rerun (Viewer frame change does not re-detect or replace hint_subject.png)",
+          str(st3).startswith("done:") and bool(mask_before) and mask_after == mask_before
+          and int(ho3.get("frame", -1)) == int(ho.get("frame", -2)) and ho3.get("confirmed") is True
+          and "auto subject hint: detecting subject" not in new_log,
+          "seed=%s->%s confirmed=%s mask_same=%s log_new=%r" % (
+              ho.get("frame"), ho3.get("frame"), ho3.get("confirmed"), mask_after == mask_before, new_log[-120:]))
     nuke.delete(g); nuke.delete(r)
 
 

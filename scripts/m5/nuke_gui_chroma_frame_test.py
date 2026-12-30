@@ -998,11 +998,13 @@ def begin_subject_hint_flow():
         t.timeout.connect(driver8)
         timers["driver8"] = t
         t.start()
-        rotoist_simple.select_objects(gh)
+        # GUI Run on an unconfirmed subject hint must route to the Selector hint review instead of baking immediately
+        rotoist_simple.run(gh)
         try:
             t.stop()
         except Exception:
             pass
+        refs["hints"]["subject_flow"]["gate_status"] = str(gh["status"].value())
         after_subject_hint_flow(gh)
     except Exception:
         log("subject_hint_flow EXC\n" + traceback.format_exc())
@@ -1046,6 +1048,8 @@ def driver8():
                 "comb_enabled": bool(dlg.chk_combined.isEnabled()), "next_enabled": bool(dlg.btn_next.isEnabled()),
                 "prompt_seen": rec.get("prompt_seen", 0), "status": str(dlg.lbl_status1.text()),
                 "ref_frame": int(dlg.session.ref_frame), "spin": int(dlg.frame_spin.value()), "key": info.get("key"),
+                "hint_panel": bool(dlg.hint_frame_box.isVisible()), "hint_frame_count": int(dlg.hint_frame_list.count()),
+                "hint_seed_label": str(dlg.lbl_hint_frame.text()),
             }
             dlg.btn_next.click()
             rec["stack_plan"] = int(dlg.stack.currentIndex())
@@ -1098,6 +1102,9 @@ def after_subject_hint_flow(gh):
               and "Combined matte" in sf.get("plan_text", "") and "Separate matte per object" not in sf.get("plan_text", "")
               and (sel.get("green_screen") or {}).get("hint") == "subject" and str(ho.get("mask_rel")) == "analysis/selection/hint_subject.png"
               and os.path.isfile(hmask) and (sel.get("outputs") or {}) == {"combined": True, "separate": False}
+              and v.get("hint_panel") and v.get("hint_frame_count", 0) >= 1 and "Seed frame: 3" in v.get("hint_seed_label", "")
+              and ho.get("confirmed") is True and int(ho.get("frame", -1)) == 3
+              and "selection saved" in str(sf.get("gate_status", ""))
               and "green-screen key" in str(gh["selection_summary"].value()) and "Combined" in str(gh["selection_summary"].value()),
               "view=%s hint_obj=%s mask=%s summary=%s" % (v, ho, os.path.isfile(hmask), gh["selection_summary"].value()))
     except Exception:

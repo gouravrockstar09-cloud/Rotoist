@@ -32,6 +32,114 @@ CATEGORY_CHOICES = ["auto", "character", "animal", "ball", "vehicle", "plant", "
 QUALITY_CHOICES = [("Rough", "draft"), ("Standard", "standard"), ("Best", "hero")]
 
 
+def suggest_hint_frames(cache, first, last, ref_frame, max_n=5):
+    """Cheap candidate-frame shortlist for the subject-hint review (no model calls).
+
+    Uses the cached keying-range scan coverage when present (high visible-screen coverage usually means a more
+    complete, better separated subject), with a fallback spread across the node range including the current frame.
+    """
+    first, last, ref_frame = int(first), int(last), int(ref_frame)
+    max_n = max(1, int(max_n or 5))
+    cache = str(cache or "").replace("\\", "/").rstrip("/")
+    scan = None
+    span_first, span_last = first, last
+    for path in (cache + "/analysis/keying_range.json", cache + "/run_state.json"):
+        if not cache or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            k = (d.get("keying") or d) if path.endswith("run_state.json") else d
+            sc = k.get("scan") if isinstance(k, dict) else None
+            if isinstance(sc, dict) and (sc.get("frames") or []):
+                if path.endswith("run_state.json"):
+                    if int(k.get("node_first", first)) != first or int(k.get("node_last", last)) != last:
+                        continue
+                else:
+                    if int(d.get("node_first", first)) != first or int(d.get("node_last", last)) != last:
+                        continue
+                scan = sc
+                span_first = int(k.get("first", first))
+                span_last = int(k.get("last", last))
+                break
+        except Exception:
+            continue
+    out = []
+    if scan:
+        fr = {int(x.get("frame")): x for x in (scan.get("frames") or []) if x.get("frame") is not None}
+        mid = 0.5 * (span_first + span_last)
+        scored = []
+        for f in range(span_first, span_last + 1):
+            x = fr.get(f) or {}
+            cov = float(x.get("coverage") or x.get("candidate_coverage") or 0.0)
+            if not x.get("detected") and cov <= 0.0:
+                continue
+            # prefer high screen coverage, near the middle of the keyed span, slightly prefer exact middle
+            sc = cov + 0.015 * max(0.0, 1.0 - abs(f - mid) / max(1.0, 0.5 * (span_last - span_first)))
+            scored.append((sc, f, cov, bool(x.get("detected"))))
+        scored.sort(key=lambda t: (-t[0], t[1]))
+        min_gap = max(1, (span_last - span_first) // max(8, max_n * 2))
+        picked = []
+        for sc, f, cov, det in scored:
+            if any(abs(f - pf) < min_gap for _ps, pf, _pc, _pd in picked):
+                continue
+            picked.append((sc, f, cov, det))
+            if len(picked) >= max_n - 1:
+                break
+        # always keep the artist's current frame visible for comparison
+        if span_first <= ref_frame <= span_last and all(pf != ref_frame for _ps, pf, _pc, _pd in picked):
+            x = fr.get(ref_frame) or {}
+            picked.append((0.0, ref_frame, float(x.get("coverage") or 0.0), bool(x.get("detected"))))
+        for sc, f, cov, det in picked[:max_n]:
+            out.append({"frame": int(f), "coverage": round(cov, 4), "score": round(sc, 4),
+                        "reason": ("screen visible %.0f%%" % (cov * 100.0)) if cov > 0 else "sampled frame",
+                        "recommended": not out})
+    if not out:
+        n = min(max_n, max(1, last - first + 1))
+        frames = sorted(set([ref_frame] + [int(round(first + i * (last - first) / max(1, n - 1))) for i in range(n)]))
+        frames = [max(first, min(last, f)) for f in frames][:max_n]
+        for i, f in enumerate(frames):
+            out.append({"frame": int(f), "coverage": 0.0, "score": 0.0,
+                        "reason": "current frame" if f == ref_frame else "sampled frame", "recommended": i == 0})
+    return out
+
+
+def hint_warnings(ho, hint_frame=None, first=None, last=None, keying_range=None):
+    """Human-readable risk flags for a subject-hint seed mask (shown before the expensive bake)."""
+    if not ho:
+        return ["No subject hint mask selected."]
+    m = ho.get("metrics") or {}
+    warns = []
+    try:
+        area = float(m.get("area_frac") or 0.0)
+        if 0.0 < area < 0.015:
+            warns.append("Hint mask covers only %.1f%% of the frame - may be a partial/head/hand fragment." % (area * 100.0))
+        elif area > 0.60:
+            warns.append("Hint mask covers %.0f%% of the frame - may include background/whole frame." % (area * 100.0))
+        bt = float(m.get("border_touch") or 0.0)
+        if bt > 0.22:
+            warns.append("Hint mask touches the frame border heavily (%.0f%%) - subject may be cropped." % (bt * 100.0))
+        conf = float(ho.get("confidence") or 0.0)
+        if conf < 0.35 and str(ho.get("source") or "") != "manual_hint":
+            warns.append("Low subject classification confidence (%.0f%%)." % (conf * 100.0))
+        det = str(ho.get("detected_label") or "").lower()
+        if det in ("ski mask", "mask", "hat", "cap", "bonnet", "shower cap", "hand", "finger"):
+            warns.append("Detected label is '%s' - the hint may only cover a head/hand part, not the whole subject." % det)
+    except Exception:
+        pass
+    try:
+        hf = int(hint_frame if hint_frame is not None else ho.get("frame", -1))
+        if keying_range and hf >= 0:
+            kf, kl = int(keying_range.get("first", first)), int(keying_range.get("last", last))
+            if hf < kf or hf > kl:
+                warns.append("Hint seed frame %d is outside the detected keying span %d-%d." % (hf, kf, kl))
+        elif first is not None and last is not None and hf >= 0 and (hf < int(first) or hf > int(last)):
+            warns.append("Hint seed frame %d is outside the node range %d-%d." % (hf, int(first), int(last)))
+    except Exception:
+        pass
+    return warns
+
+
 def mask_overlay(mask_path, color, alpha_fill=105, alpha_rim=215, max_dim=2048):
     """Colored RGBA overlay for a grayscale mask, transparent outside the mask (Qt-only, no numpy).
 
@@ -236,8 +344,15 @@ class SelectionSession:
         self.separate = True
         self.use_green_screen = False
         self.hint_mode = "none"          # "none" | "chroma" | "subject" (CorridorKey auto hint in keying mode)
-        self.hint_object = None          # auto-detected subject hint record (hint_mode == "subject")
+        self.hint_object = None          # subject hint seed record (hint_mode == "subject")
         self.hint_cand_index = 0
+        self.hint_frame = int(ref_frame)
+        self.hint_confirmed = False
+        self.hint_warnings = []
+        self.hint_frame_suggestions = []
+        self.hint_preview_path = ""      # rendered PNG for a candidate hint frame (may differ from reference frame)
+        self._helper_frame = int(ref_frame)
+        self._main_image_path = self.image_path
         self.green_screen_info = {"green_screen": False, "key": None}
         self.init_result = {}
         self.started = False
@@ -255,6 +370,7 @@ class SelectionSession:
         resp = self.client.call({"cmd": "init", "image": self.image_path, "models_dir": self.models_dir,
                                  "out_dir": self.auto_dir, "use_cuda": True}, timeout=300.0)
         self.init_result = resp
+        self._helper_frame = int(self.ref_frame)
         self.green_screen_info = resp.get("green_screen") or {"green_screen": False, "key": None}
         self.started = True
         return resp
@@ -282,13 +398,20 @@ class SelectionSession:
                     mrel = str((ho or {}).get("mask_rel") or "analysis/selection/hint_subject.png").replace("\\", "/")
                     mf = os.path.join(self.cache, mrel).replace("\\", "/")
                     if ho and os.path.isfile(mf):
+                        self.hint_frame = int(ho.get("frame", self.ref_frame) or self.ref_frame)
+                        self.hint_confirmed = bool(ho.get("confirmed", False))
+                        self.hint_warnings = list(ho.get("warnings") or [])
                         self.hint_object = {"label": str(ho.get("label") or "subject"),
                                             "category": str(ho.get("category") or "object"),
                                             "detected_category": str(ho.get("detected_category") or ho.get("category") or "object"),
                                             "detected_label": str(ho.get("detected_label") or ""),
                                             "confidence": float(ho.get("confidence") or 0.0),
                                             "metrics": ho.get("metrics") or {}, "mask_file": mf, "mask_rel": mrel,
-                                            "source": "auto_hint"}
+                                            "source": str(ho.get("source") or "auto_hint"),
+                                            "frame": self.hint_frame, "confirmed": self.hint_confirmed,
+                                            "warnings": list(self.hint_warnings),
+                                            "prompt_point": ho.get("prompt_point"),
+                                            "prompt_points": list(ho.get("prompt_points") or [])}
                     else:
                         self.hint_mode = "none"
             outs = sel.get("outputs") or {}
@@ -331,7 +454,9 @@ class SelectionSession:
             raise RuntimeError("no reference renderer available")
         img = cb(frame)
         self.image_path = str(img).replace("\\", "/")
+        self._main_image_path = self.image_path
         self.ref_frame = frame
+        self._helper_frame = frame
         self.objects = []
         self.candidates = []
         self.next_id = 1
@@ -339,6 +464,11 @@ class SelectionSession:
         self.hint_mode = "none"
         self.hint_object = None
         self.hint_cand_index = 0
+        self.hint_frame = frame
+        self.hint_confirmed = False
+        self.hint_warnings = []
+        self.hint_preview_path = ""
+        self.hint_frame_suggestions = []
         if self.started:
             resp = self.client.call({"cmd": "init", "image": self.image_path, "models_dir": self.models_dir,
                                      "out_dir": self.auto_dir, "use_cuda": True}, timeout=300.0)
@@ -377,11 +507,160 @@ class SelectionSession:
         self.objects.append(obj)
         return obj
 
+    def _ensure_main_helper(self):
+        """Point the persistent analysis helper back at the main reference frame image."""
+        if self._helper_frame == self.ref_frame and self.image_path == self._main_image_path:
+            return
+        if not self.started:
+            self.start()
+            return
+        resp = self.client.call({"cmd": "init", "image": self._main_image_path, "models_dir": self.models_dir,
+                                 "out_dir": self.auto_dir, "use_cuda": True}, timeout=300.0)
+        self.init_result = resp
+        self.green_screen_info = resp.get("green_screen") or {"green_screen": False, "key": None}
+        self._helper_frame = int(self.ref_frame)
+        self.image_path = self._main_image_path
+
+    def _propose_current(self, grid=5, max_n=10):
+        resp = self.client.call({"cmd": "propose", "grid": int(grid), "max": int(max_n)}, timeout=300.0)
+        return resp.get("candidates") or []
+
     def auto_detect(self, grid=5, max_n=10):
         self.start()
-        resp = self.client.call({"cmd": "propose", "grid": int(grid), "max": int(max_n)}, timeout=300.0)
-        self.candidates = resp.get("candidates") or []
+        self._ensure_main_helper()
+        self.candidates = self._propose_current(grid, max_n)
         return self.candidates
+
+    def suggest_hint_frames(self, max_n=5):
+        self.hint_frame_suggestions = suggest_hint_frames(self.cache, self.first, self.last, self.ref_frame, max_n=max_n)
+        return self.hint_frame_suggestions
+
+    def _hint_warnings(self, ho=None):
+        kr = None
+        try:
+            p = self.cache + "/analysis/keying_range.json"
+            if os.path.isfile(p):
+                with open(p, encoding="utf-8") as f:
+                    kr = json.load(f)
+        except Exception:
+            kr = None
+        return hint_warnings(ho if ho is not None else self.hint_object, self.hint_frame, self.first, self.last, kr)
+
+    def _set_hint_cand(self, cand, frame, source="auto_hint"):
+        if not cand:
+            self.hint_object = None
+            self.hint_warnings = self._hint_warnings(None)
+            return None
+        rec = self._make_record(cand, 1, source)
+        rec["mask_rel"] = "analysis/selection/hint_subject.png"
+        rec["frame"] = int(frame)
+        rec["confirmed"] = False
+        rec["source"] = source
+        pp = rec.get("prompt_point")
+        if not rec.get("prompt_points") and pp:
+            try:
+                rec["prompt_points"] = [[float(pp[0]), float(pp[1]), 1]]
+            except Exception:
+                pass
+        self.hint_object = rec
+        self.hint_frame = int(frame)
+        self.hint_confirmed = False
+        self.hint_warnings = self._hint_warnings(rec)
+        rec["warnings"] = list(self.hint_warnings)
+        return rec
+
+    def analyze_hint_frame(self, frame, render_callback=None, grid=5, max_n=10):
+        """Analyze a candidate seed frame for the subject hint without changing selection.reference_frame."""
+        frame = int(frame)
+        cb = render_callback or self.render_reference
+        if cb is None:
+            raise RuntimeError("no reference renderer available for hint frame analysis")
+        self.start()
+        png = str(cb(frame)).replace("\\", "/")
+        resp = self.client.call({"cmd": "init", "image": png, "models_dir": self.models_dir,
+                                 "out_dir": self.auto_dir, "use_cuda": True}, timeout=300.0)
+        self.hint_preview_path = png
+        self._helper_frame = frame
+        self.candidates = self._propose_current(grid, max_n)
+        cand = self.pick_hint_candidate(self.candidates)
+        try:
+            self.hint_cand_index = self.candidates.index(cand) if cand is not None else 0
+        except Exception:
+            self.hint_cand_index = 0
+        rec = self._set_hint_cand(cand, frame, source="auto_hint")
+        if rec:
+            self.hint_mode = "subject"
+            self.combined = True
+            self.separate = False
+        return rec
+
+    def _ensure_hint_helper(self):
+        if self._helper_frame == self.hint_frame and self._helper_frame != self.ref_frame:
+            if self.hint_preview_path and os.path.isfile(self.hint_preview_path):
+                return
+        if self.hint_frame == self.ref_frame:
+            self.start()
+            self._ensure_main_helper()
+            return
+        if not self.hint_preview_path or not os.path.isfile(self.hint_preview_path):
+            raise RuntimeError("Render/analyze hint frame %d first." % int(self.hint_frame))
+        self.start()
+        self.client.call({"cmd": "init", "image": self.hint_preview_path, "models_dir": self.models_dir,
+                          "out_dir": self.auto_dir, "use_cuda": True}, timeout=300.0)
+        self._helper_frame = int(self.hint_frame)
+
+    def segment_hint_point(self, nx, ny):
+        self._ensure_hint_helper()
+        resp = self.client.call({"cmd": "segment", "point": [float(nx), float(ny)]}, timeout=120.0)
+        alts = resp.pop("alternatives", None) or []
+        self.candidates = alts
+        rec = self._set_hint_cand(resp, self.hint_frame, source="manual_hint")
+        if rec:
+            rec["prompt_point"] = [float(nx), float(ny)]
+            rec["prompt_points"] = [[float(nx), float(ny), 1]]
+            rec["warnings"] = list(self.hint_warnings)
+        return rec
+
+    def segment_hint_box(self, x1, y1, x2, y2):
+        x1, x2 = sorted([float(x1), float(x2)])
+        y1, y2 = sorted([float(y1), float(y2)])
+        if x2 - x1 < 0.002 or y2 - y1 < 0.002:
+            raise RuntimeError("box is too small")
+        self._ensure_hint_helper()
+        resp = self.client.call({"cmd": "segment", "box": [x1, y1, x2, y2]}, timeout=120.0)
+        alts = resp.pop("alternatives", None) or []
+        self.candidates = alts
+        rec = self._set_hint_cand(resp, self.hint_frame, source="manual_hint")
+        if rec:
+            cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+            rec["prompt_point"] = [cx, cy]
+            rec["prompt_points"] = [[cx, cy, 1]]
+            rec["warnings"] = list(self.hint_warnings)
+        return rec
+
+    def refine_hint(self, nx, ny, positive=True):
+        obj = self.hint_object
+        if not obj:
+            raise RuntimeError("Create a subject hint mask first (Box/Click), then refine it.")
+        seed = [list(p) for p in (obj.get("prompt_points") or [])]
+        if not seed:
+            if obj.get("prompt_point"):
+                seed = [[float(obj["prompt_point"][0]), float(obj["prompt_point"][1]), 1]]
+            else:
+                raise RuntimeError("This auto hint has no prompt point to refine from - use Box/Click to create a manual hint first.")
+        pts = seed + [[float(nx), float(ny), 1 if positive else 0]]
+        if len(pts) > 24:
+            pts = pts[:1] + pts[-23:]
+        self._ensure_hint_helper()
+        resp = self.client.call({"cmd": "segment", "points": pts, "tag": "hint_refine"}, timeout=120.0)
+        alts = resp.pop("alternatives", None) or []
+        self.candidates = alts
+        rec = self._set_hint_cand(resp, self.hint_frame, source="manual_hint")
+        if rec:
+            rec["prompt_point"] = obj.get("prompt_point")
+            rec["prompt_points"] = pts
+            rec["warnings"] = list(self.hint_warnings)
+        return rec
 
     def add_candidate(self, idx_or_cand, source=None):
         if isinstance(idx_or_cand, dict):
@@ -403,6 +682,7 @@ class SelectionSession:
 
     def segment_point(self, nx, ny):
         self.start()
+        self._ensure_main_helper()
         self.candidates = []
         resp = self.client.call({"cmd": "segment", "point": [float(nx), float(ny)]}, timeout=120.0)
         obj = self._add_segmented(resp, "click")
@@ -415,6 +695,7 @@ class SelectionSession:
 
     def segment_box(self, x1, y1, x2, y2):
         self.start()
+        self._ensure_main_helper()
         x1, x2 = sorted([float(x1), float(x2)])
         y1, y2 = sorted([float(y1), float(y2)])
         if x2 - x1 < 0.002 or y2 - y1 < 0.002:
@@ -436,6 +717,7 @@ class SelectionSession:
         if obj is None:
             raise RuntimeError("select an object first")
         self.start()
+        self._ensure_main_helper()
         self.candidates = []
         seed = [list(p) for p in (obj.get("prompt_points") or [])]
         if not seed:
@@ -557,17 +839,22 @@ class SelectionSession:
     def auto_subject_hint(self):
         """Automatically detect a foreground subject for the CorridorKey subject hint (SAM auto-detect)."""
         self.start()
-        if not self.candidates:
-            self.auto_detect(5, 10)
+        moved = (self.hint_frame != int(self.ref_frame)) or (self._helper_frame != int(self.ref_frame))
+        self._ensure_main_helper()
+        self.hint_frame = int(self.ref_frame)
+        self.hint_preview_path = ""
+        if moved or not self.candidates:
+            self.candidates = self._propose_current(5, 10)
         cand = self.pick_hint_candidate(self.candidates)
         if not cand:
+            self.hint_object = None
+            self.hint_warnings = self._hint_warnings(None)
             return None
         try:
             self.hint_cand_index = self.candidates.index(cand)
         except Exception:
             self.hint_cand_index = 0
-        self.hint_object = self._make_record(cand, 1, "auto_hint")
-        self.hint_object["mask_rel"] = "analysis/selection/hint_subject.png"
+        self._set_hint_cand(cand, self.ref_frame, source="auto_hint")
         self.hint_mode = "subject"
         self.combined = True
         self.separate = False
@@ -577,13 +864,15 @@ class SelectionSession:
         """Cycle to the next auto-detected candidate as the subject hint."""
         self.start()
         if not self.candidates:
-            self.auto_detect(5, 10)
+            if self.hint_frame == self.ref_frame:
+                self.auto_detect(5, 10)
+            else:
+                return None
         if not self.candidates:
             return None
         self.hint_cand_index = (int(self.hint_cand_index) + 1) % len(self.candidates)
         cand = self.candidates[self.hint_cand_index]
-        self.hint_object = self._make_record(cand, 1, "auto_hint")
-        self.hint_object["mask_rel"] = "analysis/selection/hint_subject.png"
+        self._set_hint_cand(cand, self.hint_frame, source="auto_hint")
         return self.hint_object
 
     def set_quality(self, quality_label):
@@ -609,6 +898,7 @@ class SelectionSession:
                     dst = os.path.join(self.selection_dir, "hint_subject.png").replace("\\", "/")
                     os.makedirs(self.selection_dir, exist_ok=True)
                     shutil.copyfile(src, dst)
+                confirmed = bool(self.hint_confirmed)
                 out["hint_object"] = {
                     "label": str(self.hint_object.get("label") or "subject"),
                     "category": str(self.hint_object.get("category") or "object"),
@@ -616,7 +906,13 @@ class SelectionSession:
                     "detected_label": str(self.hint_object.get("detected_label") or ""),
                     "confidence": float(self.hint_object.get("confidence") or 0.0),
                     "metrics": self.hint_object.get("metrics") or {},
-                    "mask_rel": mask_rel, "source": "auto_hint",
+                    "mask_rel": mask_rel,
+                    "source": str(self.hint_object.get("source") or "auto_hint"),
+                    "frame": int(self.hint_object.get("frame", self.hint_frame)),
+                    "confirmed": confirmed,
+                    "warnings": list(self.hint_warnings or self.hint_object.get("warnings") or []),
+                    "prompt_point": self.hint_object.get("prompt_point"),
+                    "prompt_points": self.hint_object.get("prompt_points") or [],
                 }
             return out
         objs = []
@@ -656,6 +952,19 @@ class SelectionSession:
 
     def save(self, plan=None, quality_label="Standard"):
         os.makedirs(self.selection_dir, exist_ok=True)
+        if self.hint_mode == "subject" and self.hint_object:
+            self.hint_confirmed = True
+            self.hint_object["confirmed"] = True
+            self.hint_frame = int(self.hint_object.get("frame", self.hint_frame))
+            self.hint_warnings = self._hint_warnings(self.hint_object)
+            self.hint_object["warnings"] = list(self.hint_warnings)
+            if isinstance(plan, dict):
+                plan["hint_confirmed"] = True
+                plan["hint_frame"] = self.hint_frame
+                for o in (plan.get("objects") or []):
+                    if o.get("green_screen"):
+                        o["hint_confirmed"] = True
+                        o["hint_frame"] = self.hint_frame
         sel = self.build_selection(save_masks=True)
         sel_path = os.path.join(self.selection_dir, "selection.json")
         with open(sel_path, "w", encoding="utf-8") as f:
@@ -1039,6 +1348,29 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             self.btn_hint_pick.setToolTip("Cycle through the auto-detected SAM candidates for the subject hint (runs auto-detect first if needed).")
             self.btn_hint_pick.setVisible(False)
             rv.addWidget(self.btn_hint_pick)
+            # subject-hint review panel: suggested frames + seed warnings (artist-assisted, shown before baking)
+            self.hint_frame_box = QtWidgets.QGroupBox("Subject hint seed - review before bake")
+            hfl = QtWidgets.QVBoxLayout(self.hint_frame_box)
+            hfl.setContentsMargins(6, 4, 6, 4)
+            self.lbl_hint_frame = QtWidgets.QLabel("Seed frame: -")
+            self.lbl_hint_frame.setWordWrap(True)
+            hfl.addWidget(self.lbl_hint_frame)
+            self.hint_frame_list = QtWidgets.QListWidget()
+            self.hint_frame_list.setMaximumHeight(96)
+            self.hint_frame_list.setToolTip("Suggested frames in the keyed span (ranked by visible screen coverage). "
+                                            "Click a frame to analyze it for a subject hint.")
+            hfl.addWidget(self.hint_frame_list)
+            self.lbl_hint_warn = QtWidgets.QLabel("")
+            self.lbl_hint_warn.setWordWrap(True)
+            self.lbl_hint_warn.setStyleSheet("color:#ffb86b; padding:2px 0;")
+            self.lbl_hint_warn.setVisible(False)
+            hfl.addWidget(self.lbl_hint_warn)
+            self.lbl_hint_edit = QtWidgets.QLabel("Box/Click on the image creates a manual subject hint; Shift+click adds a point, Alt+click subtracts.")
+            self.lbl_hint_edit.setWordWrap(True)
+            self.lbl_hint_edit.setStyleSheet("color:#9fb3c8;")
+            hfl.addWidget(self.lbl_hint_edit)
+            self.hint_frame_box.setVisible(False)
+            rv.addWidget(self.hint_frame_box)
             row = QtWidgets.QHBoxLayout()
             self.btn_auto = QtWidgets.QPushButton("Auto-detect")
             self.btn_auto.setToolTip("Re-run automatic object detection (SAM 3.1 proposals + classifier); runs automatically when the Selector opens")
@@ -1170,6 +1502,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             self.btn_hint_chroma.clicked.connect(lambda: self._pick_hint("chroma"))
             self.btn_hint_subject.clicked.connect(lambda: self._pick_hint("subject"))
             self.btn_hint_pick.clicked.connect(self._next_hint_candidate)
+            self.hint_frame_list.currentRowChanged.connect(self._hint_frame_selected)
             self.chk_combined.toggled.connect(self._combined_toggled)
             self.chk_separate.toggled.connect(self._separate_toggled)
             self.obj_table.itemChanged.connect(self._obj_item_changed)
@@ -1183,6 +1516,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             self._update_quality_hint()
             self._set_tool("click")
             self.lbl_ref.setText("frame %d" % session.ref_frame)
+            self.canvas_path = str(session.image_path or "")
 
         # ------------------------------------------------------------ busy/status
         def _busy_run(self, fn, status):
@@ -1214,11 +1548,20 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             return detected, str(info.get("key") or "").lower(), float(info.get("fraction") or 0.0)
 
         def _refresh_all(self):
+            gs_now = bool(session.use_green_screen)
+            hint_subject_now = bool(gs_now and session.hint_mode == "subject")
+            desired = str(session.image_path or "")
+            if hint_subject_now and session.hint_preview_path and session.hint_frame != session.ref_frame and os.path.isfile(session.hint_preview_path):
+                desired = str(session.hint_preview_path)
+            if desired and desired != getattr(self, "canvas_path", ""):
+                self.canvas.set_image(desired)
+                self.canvas_path = desired
             self.canvas.set_objects(session.objects)
             self._refresh_table()
             detected, ckey, cfrac = self._chroma_info()
             gs = bool(session.use_green_screen)
             hint_on = session.hint_mode if gs else "none"
+            hint_subject = bool(gs and hint_on == "subject")
             hint_tag = " + chroma hint" if hint_on == "chroma" else (" + subject hint" if hint_on == "subject" else "")
             if detected:
                 ktxt = ckey if ckey in ("green", "blue") else "blue/green"
@@ -1268,28 +1611,38 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
                 if gs and hint_on == "subject":
                     ho = session.hint_object or {}
                     if ho:
-                        self.lbl_hint.setText("Auto hint subject: %s (%s, %.0f%%)" % (
-                            ho.get("label", "subject"), ho.get("category", "object"), 100.0 * float(ho.get("confidence", 0.0) or 0.0)))
+                        seed_txt = " \u00b7 seed frame %d" % int(ho.get("frame", session.hint_frame))
+                        self.lbl_hint.setText("Auto hint subject: %s (%s, %.0f%%)%s" % (
+                            ho.get("label", "subject"), ho.get("category", "object"),
+                            100.0 * float(ho.get("confidence", 0.0) or 0.0), seed_txt))
                     else:
-                        self.lbl_hint.setText("Auto hint subject: detecting…")
+                        self.lbl_hint.setText("Auto hint subject: detecting.")
                     self.lbl_hint.setVisible(True)
                     self.btn_hint_pick.setVisible(True)
+                    self.hint_frame_box.setVisible(True)
+                    self._populate_hint_frames()
+                    self._refresh_hint_review()
                 elif gs and hint_on == "chroma":
                     self.lbl_hint.setText("Auto hint: rough foreground matte from the detected screen colour (CorridorKey refines it)")
                     self.lbl_hint.setVisible(True)
                     self.btn_hint_pick.setVisible(False)
+                    self.hint_frame_box.setVisible(False)
                 else:
                     self.lbl_hint.setVisible(False)
                     self.btn_hint_pick.setVisible(False)
+                    self.hint_frame_box.setVisible(False)
             except Exception:
                 pass
+            if hint_subject and session.hint_object and session.hint_object.get("mask_file"):
+                self.canvas.set_candidate_overlay(session.hint_object.get("mask_file"))
+            else:
+                self.canvas.set_candidate_overlay(None)
             if gs:
                 self.cand_box.setVisible(False)
-                self.canvas.set_candidate_overlay(None)
             self.obj_table.setEnabled(not gs)
             self.btn_auto.setEnabled(not gs)
-            self.btn_click.setEnabled(not gs)
-            self.btn_box.setEnabled(not gs)
+            self.btn_click.setEnabled((not gs) or hint_subject)
+            self.btn_box.setEnabled((not gs) or hint_subject)
             self.btn_add_cand.setEnabled(not gs)
             self.btn_remove.setEnabled(not gs)
             self.btn_clear.setEnabled(not gs)
@@ -1409,31 +1762,121 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
         def _auto_subject_hint(self):
             if self._busy or not session.use_green_screen:
                 return
-            ho = self._busy_run(lambda: session.auto_subject_hint(), "Auto-detecting hint subject (SAM)…")
+            ho = self._busy_run(lambda: session.auto_subject_hint(), "Auto-detecting hint subject (SAM).")
             if ho is None:
                 # no candidate: fall back to the automated chroma hint so keying still works automatically
                 session.set_hint_mode("chroma")
                 self._refresh_all()
-                self.lbl_status1.setText("Auto hint: no reliable subject candidate found — using automated chroma hint instead.")
+                self.lbl_status1.setText("Auto hint: no reliable subject candidate found - using automated chroma hint instead.")
                 return
             self._refresh_all()
-            self.lbl_status1.setText("Keying mode + auto subject hint: %s (%s, %.0f%%) — CorridorKey is guided by this subject." % (
-                ho.get("label", "subject"), ho.get("category", "object"), 100.0 * float(ho.get("confidence", 0.0) or 0.0)))
+            warnings = session.hint_warnings or []
+            self.lbl_status1.setText("Keying mode + auto subject hint: %s (%s, %.0f%%) on frame %d - review the seed overlay and choose a suggested frame if needed." % (
+                ho.get("label", "subject"), ho.get("category", "object"), 100.0 * float(ho.get("confidence", 0.0) or 0.0),
+                int(ho.get("frame", session.hint_frame))))
+            if warnings:
+                self.lbl_hint_warn.setText("Review: " + " ".join(warnings))
 
         def _next_hint_candidate(self):
             if self._busy or not session.use_green_screen or session.hint_mode != "subject":
                 return
-            ho = self._busy_run(lambda: session.next_subject_hint(), "Auto hint subject: trying next candidate…")
+            ho = self._busy_run(lambda: session.next_subject_hint(), "Auto hint subject: trying next candidate.")
             if ho is None:
                 return
             self._refresh_all()
-            self.lbl_status1.setText("Auto hint subject: %s (%s, %.0f%%) — candidate %d of %d." % (
+            self.lbl_status1.setText("Auto hint subject: %s (%s, %.0f%%) - candidate %d of %d (frame %d)." % (
                 ho.get("label", "subject"), ho.get("category", "object"), 100.0 * float(ho.get("confidence", 0.0) or 0.0),
-                int(session.hint_cand_index) + 1, len(session.candidates)))
+                int(session.hint_cand_index) + 1, len(session.candidates), int(ho.get("frame", session.hint_frame))))
+
+        def _populate_hint_frames(self):
+            try:
+                sugg = session.hint_frame_suggestions or session.suggest_hint_frames(5)
+            except Exception:
+                sugg = []
+            self.hint_frame_list.blockSignals(True)
+            self.hint_frame_list.clear()
+            cur_row = -1
+            seed_f = int(session.hint_object.get("frame", session.hint_frame)) if session.hint_object else int(session.hint_frame)
+            for i, sg in enumerate(sugg):
+                f = int(sg.get("frame", 0))
+                tag = "suggested" if sg.get("recommended") else "candidate"
+                cov = float(sg.get("coverage") or 0.0)
+                txt = "f%d  %s  %s" % (f, ("screen %.0f%%" % (cov * 100.0)) if cov > 0 else sg.get("reason", ""), tag)
+                it = QtWidgets.QListWidgetItem(txt)
+                it.setData(Qt.UserRole, f)
+                self.hint_frame_list.addItem(it)
+                if f == seed_f:
+                    cur_row = i
+            if cur_row >= 0:
+                self.hint_frame_list.setCurrentRow(cur_row)
+            self.hint_frame_list.blockSignals(False)
+
+        def _refresh_hint_review(self):
+            ho = session.hint_object or {}
+            frame_txt = "Seed frame: %d" % int(ho.get("frame", session.hint_frame)) if ho else "Seed frame: not analyzed"
+            if ho:
+                try:
+                    area = 100.0 * float((ho.get("metrics") or {}).get("area_frac") or 0.0)
+                    frame_txt += " \u00b7 mask covers %.1f%% of frame" % area
+                except Exception:
+                    pass
+                if session.hint_confirmed:
+                    frame_txt += " \u00b7 confirmed"
+                else:
+                    frame_txt += " \u00b7 review and Save / Start Bake to confirm"
+            else:
+                frame_txt += " - pick a suggested frame or use Box/Click on the image."
+            self.lbl_hint_frame.setText(frame_txt)
+            warns = list(session.hint_warnings or [])
+            if warns:
+                self.lbl_hint_warn.setText("Review: " + " ".join(warns))
+                self.lbl_hint_warn.setVisible(True)
+            elif ho and not session.hint_confirmed:
+                self.lbl_hint_warn.setText("Review the hint mask overlay, then Save / Start Bake to confirm this seed frame.")
+                self.lbl_hint_warn.setVisible(True)
+            else:
+                self.lbl_hint_warn.setText("")
+                self.lbl_hint_warn.setVisible(False)
+            try:
+                self.hint_frame_list.blockSignals(True)
+                seed_f = int(ho.get("frame", session.hint_frame)) if ho else -1
+                for i in range(self.hint_frame_list.count()):
+                    it = self.hint_frame_list.item(i)
+                    if it is not None and int(it.data(Qt.UserRole)) == seed_f:
+                        self.hint_frame_list.setCurrentRow(i)
+                        break
+                self.hint_frame_list.blockSignals(False)
+            except Exception:
+                pass
+
+        def _hint_frame_selected(self, row):
+            if self._busy or not session.use_green_screen or session.hint_mode != "subject":
+                return
+            it = self.hint_frame_list.item(row) if row >= 0 else None
+            if it is None:
+                return
+            try:
+                frame = int(it.data(Qt.UserRole))
+            except Exception:
+                return
+            ho = self._busy_run(lambda: session.analyze_hint_frame(frame, on_render_reference), "Analyzing subject hint on frame %d (SAM)..." % frame)
+            if ho is None:
+                self._refresh_all()
+                self.lbl_status1.setText("Frame %d: no reliable subject candidate - try another suggested frame or Box/Click." % frame)
+                return
+            self._refresh_all()
+            self.lbl_status1.setText("Subject hint frame %d: %s (%s, %.0f%%) - review the overlay, then Save / Start Bake." % (
+                frame, ho.get("label", "subject"), ho.get("category", "object"), 100.0 * float(ho.get("confidence", 0.0) or 0.0)))
 
         def _sync_refine_marks(self):
-            obj = session.get_object(self._selected_oid) if self._selected_oid is not None else None
             marks = []
+            if session.use_green_screen and session.hint_mode == "subject":
+                ho = session.hint_object or {}
+                if self.canvas.tool == "click":
+                    marks = ho.get("prompt_points") or []
+                self.canvas.set_refine_marks(marks)
+                return
+            obj = session.get_object(self._selected_oid) if self._selected_oid is not None else None
             if obj and self.canvas.tool == "click":
                 marks = obj.get("prompt_points") or []
             self.canvas.set_refine_marks(marks)
@@ -1515,6 +1958,25 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
 
         def _canvas_object(self, kind, *coords):
             if session.use_green_screen:
+                if session.hint_mode != "subject":
+                    return
+                ho = None
+                if kind == "click":
+                    ho = self._busy_run(lambda: session.segment_hint_point(coords[0], coords[1]),
+                                        "Creating manual subject hint (SAM).")
+                elif kind == "box":
+                    ho = self._busy_run(lambda: session.segment_hint_box(coords[0], coords[1], coords[2], coords[3]),
+                                        "Creating manual subject hint from box (SAM).")
+                elif kind == "refine":
+                    ho = self._busy_run(lambda: session.refine_hint(coords[0], coords[1], bool(coords[2])),
+                                        "Refining subject hint (SAM).")
+                if ho is not None:
+                    self._refresh_all()
+                    self.lbl_status1.setText("Manual subject hint on frame %d: %s (%s, %.0f%%) - review and Save / Start Bake." % (
+                        int(ho.get("frame", session.hint_frame)), ho.get("label", "subject"),
+                        ho.get("category", "object"), 100.0 * float(ho.get("confidence", 0.0) or 0.0)))
+                else:
+                    self._refresh_all()
                 return
             if kind == "refine":
                 pos = bool(coords[2])
@@ -1788,6 +2250,17 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             html.append("</table>")
             if pl.get("ck_passes"):
                 html.append("<p><b>CorridorKey passes:</b> %d</p>" % pl.get("ck_passes"))
+            if pl.get("green_screen") and (pl.get("hint") == "subject") and sel.get("hint_object"):
+                ho = sel.get("hint_object") or {}
+                try:
+                    harea = 100.0 * float((ho.get("metrics") or {}).get("area_frac") or 0.0)
+                except Exception:
+                    harea = 0.0
+                html.append("<p><b>Subject hint seed:</b> frame %s &nbsp;\u00b7&nbsp; mask %.1f%% of frame &nbsp;\u00b7&nbsp; %s</p>" % (
+                    ho.get("frame", session.hint_frame), harea, "confirmed" if ho.get("confirmed") else "will be confirmed on Save / Start Bake"))
+                ws = ho.get("warnings") or session.hint_warnings or []
+                if ws:
+                    html.append("<p style='color:#b06000'><b>Hint review:</b> %s</p>" % " ".join(str(w) for w in ws))
             for n in pl.get("notes", []):
                 html.append("<p style='color:#444'>Note: %s</p>" % n)
             for w in pl.get("warnings", []):

@@ -141,9 +141,8 @@ def _chroma_keyer_status_text(mode, rf):
         return ("chroma keyer: CorridorKey + chroma hint — whole frame keyed with CorridorKey guided by an automated "
                 "chroma hint (reference frame %d); press Run Rotoist" % int(rf))
     if hint == "subject":
-        return ("chroma keyer: CorridorKey + subject hint — CorridorKey guided by an automated subject hint "
-                "(reference frame %d); the hint subject is detected automatically on Run Rotoist / Select objects"
-                % int(rf))
+        return ("chroma keyer: CorridorKey + subject hint - CorridorKey guided by a subject hint (reference frame %d); "
+                "review/confirm the hint seed frame in Selector (Run Rotoist opens it before baking)" % int(rf))
     return ("chroma keyer: CorridorKey (key screen) — whole frame keyed, no objects needed (reference frame %d); "
             "press Run Rotoist" % int(rf))
 
@@ -292,6 +291,14 @@ def _subject_hint_ready(cache, selection):
     return bool(ho) and bool(rel) and os.path.isfile(cache + "/" + rel)
 
 
+def _subject_hint_confirmed(cache, selection):
+    """True only after the artist confirmed the seed in the Selector (or a headless auto-run stored it)."""
+    if not _subject_hint_ready(cache, selection):
+        return False
+    ho = (selection or {}).get("hint_object") or {}
+    return bool(ho.get("confirmed", False))
+
+
 def _ensure_subject_hint(node, cache, selection, first, last, ref_frame):
     """Auto-detect the subject hint mask for keying (SAM auto-detect on the reference frame). Returns (selection, ok)."""
     if _subject_hint_ready(cache, selection):
@@ -334,11 +341,17 @@ def _ensure_subject_hint(node, cache, selection, first, last, ref_frame):
                 "confidence": float(ho.get("confidence") or 0.0), "metrics": ho.get("metrics") or {},
                 "detected_category": str(ho.get("detected_category") or ho.get("category") or "object"),
                 "detected_label": str(ho.get("detected_label") or ho.get("label") or ""),
-                "mask_rel": dst_rel, "source": "auto_hint"}
+                "mask_rel": dst_rel, "source": "auto_hint",
+                "frame": int(ref_frame), "confirmed": True}
+    try:
+        hint_obj["warnings"] = rotoist_selector.hint_warnings(hint_obj, int(ref_frame), int(first), int(last))
+    except Exception:
+        hint_obj["warnings"] = []
     selection.setdefault("green_screen", {})["hint"] = "subject"
     selection["hint_object"] = hint_obj
-    _status(node, "auto subject hint: %s (%s, %.0f%%) \u2014 CorridorKey is guided by this subject" % (
-        hint_obj["label"], hint_obj["category"], 100.0 * hint_obj["confidence"]), log=True)
+    extra = (" [review: %s]" % " ".join(hint_obj["warnings"])) if hint_obj.get("warnings") else ""
+    _status(node, "auto subject hint: %s (%s, %.0f%%) on frame %d \u2014 CorridorKey is guided by this subject%s" % (
+        hint_obj["label"], hint_obj["category"], 100.0 * hint_obj["confidence"], int(ref_frame), extra), log=True)
     return selection, True
 
 
@@ -3264,6 +3277,25 @@ def run(node):
     # ---- automated subject hint (CorridorKey + subject hint): SAM auto-detect on the reference frame
     is_keying = bool((selection.get("green_screen") or {}).get("enabled"))
     hint_mode = _selection_hint(selection) if is_keying else "none"
+    # Subject-hint seed frame is separate from selection.reference_frame; the engine tracker must be seeded on
+    # the frame the hint mask was actually drawn/analyzed on.
+    engine_ref_frame = ref_frame
+    if is_keying and hint_mode == "subject":
+        ho0 = selection.get("hint_object") or {}
+        if ho0.get("frame") is not None:
+            try:
+                sf0 = int(ho0.get("frame"))
+                if first <= sf0 <= last:
+                    engine_ref_frame = sf0
+            except Exception:
+                pass
+    if nuke.GUI and is_keying and hint_mode == "subject" and not _subject_hint_confirmed(cache, selection):
+        _status(node, "subject hint review required before baking - opening Selector to confirm the seed frame/mask", log=True)
+        select_objects(node)
+        try:
+            return str(node["status"].value() or "subject hint review")
+        except Exception:
+            return "subject hint review"
     if is_keying and hint_mode == "subject" and not _subject_hint_ready(cache, selection):
         selection, hint_ok = _ensure_subject_hint(node, cache, selection, first, last, ref_frame)
         if hint_ok:
@@ -3286,6 +3318,15 @@ def run(node):
         ref_frame = int(selection.get("reference_frame", int(node["ref_frame"].value())))
         if ref_frame < first or ref_frame > last:
             ref_frame = first
+        if is_keying and hint_mode == "subject":
+            ho1 = selection.get("hint_object") or {}
+            if ho1.get("frame") is not None:
+                try:
+                    sf1 = int(ho1.get("frame"))
+                    if first <= sf1 <= last:
+                        engine_ref_frame = sf1
+                except Exception:
+                    pass
     # ---- resume / cache reuse decision
     start_fresh = _start_fresh_value(node)
     fp = _fingerprint(node, selection, q, first, last)
@@ -3382,7 +3423,7 @@ def run(node):
         "first": first, "last": last, "node_first": first, "node_last": last,
         "plate_first": plate_first, "plate_last": plate_last,
         "is_keying": is_keying, "keying": keying_prev, "hint_mode": hint_mode,
-        "ref_frame": ref_frame, "phase": "plate", "obj_index": 0,
+        "ref_frame": engine_ref_frame, "selection_ref_frame": ref_frame, "phase": "plate", "obj_index": 0,
         "cancelled": False, "timer": None, "started": time.time(), "last_pct": -1,
         "snap": None, "state": "running",
         "plate_done": 0, "plate_total": plate_last - plate_first + 1, "plate_pct": 0.0,
@@ -3402,9 +3443,11 @@ def run(node):
         kl = max(kf, min(last, int(keying_prev.get("last", last))))
         job["first"], job["last"] = kf, kl
         job["combine_total"] = kl - kf + 1
+        if job["ref_frame"] < kf or job["ref_frame"] > kl:
+            job["ref_frame"] = kf
         if ref_frame < kf or ref_frame > kl:
             ref_frame = kf
-            job["ref_frame"] = ref_frame
+            job["selection_ref_frame"] = ref_frame
             try:
                 selection.setdefault("green_screen", {})
             except Exception:
