@@ -384,13 +384,13 @@ def plan(selection, quality="standard", ck_available=False, frame_count=1):
             ho = gs.get("hint_object") or selection.get("hint_object") or {}
             mask_rel = str(ho.get("mask_rel") or "analysis/selection/hint_subject.png").replace("\\", "/")
             # Subject hint is a keying guide (rough full-foreground mask), not an object matte: CorridorKey keys the
-            # screen at the same 0.60 hint quality as chroma hint (keeps sharp edges), then the engine repairs large
-            # partial-alpha reflection holes deep inside the foreground hint interior. No ViTMatte object-matte stage.
+            # screen with stronger foreground trust (0.85) so blue reflections (e.g. f33 door strip) stay solid
+            # foreground; chroma hint stays at 0.60. No ViTMatte object-matte stage.
             p = _base_pipeline()
             p["prompt"] = "fg_hint"
             p["hint"] = "subject"
             p["refiner"] = "corridorkey"
-            p["hint_quality"] = 0.60
+            p["hint_quality"] = 0.85
             # per-frame hints are authoritative: no carried model-hint feedback (it drifts / punches reflection holes)
             p["carry_hint"] = False
             reason = "chroma screen keying → CorridorKey with per-frame rough full-foreground hint (reflections kept foreground)"

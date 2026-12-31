@@ -203,7 +203,7 @@ def main():
                       and pl4.get("hint_confirmed") is False
                       and (pl4.get("objects") or [{}])[0].get("pipeline", {}).get("prompt") == "fg_hint"
                       and (pl4.get("objects") or [{}])[0].get("pipeline", {}).get("refiner") == "corridorkey"
-                      and abs(float((pl4.get("objects") or [{}])[0].get("pipeline", {}).get("hint_quality", 0.0)) - 0.60) < 1e-6)
+                      and abs(float((pl4.get("objects") or [{}])[0].get("pipeline", {}).get("hint_quality", 0.0)) - 0.85) < 1e-6)
         saved4 = s4.save(plan=pl4, quality_label="Best")
         sel_json = json.load(open(hr / "analysis" / "selection" / "selection.json", encoding="utf-8"))
         s5 = make_session(hr, PLATE, existing=sel_json, first=0, last=9, ref_frame=5)

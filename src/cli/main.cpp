@@ -10,7 +10,6 @@
 #include "birefnet.h"
 #include "ocio.h"
 #include "chroma.h"
-#include "ck_patch.h"
 #include <OpenImageIO/imageio.h>
 #include <cctype>
 #include <cstdlib>
@@ -81,12 +80,6 @@ static void usage() {
         "                                 --hint-out writes the auto-chroma foreground hint frames (EXR/PNG)\n"
         "                                 --foreground-hint-out writes per-frame rough full-foreground keying hints (EXR/PNG)\n"
         "                                 --foreground-protect-mask <pattern> unions a tracked reflection-protection mask\n"
-        "  detect-ck-holes --hint <file> --alpha <file> [--output <mask>] [--mismatch 0.05] [--min-area-frac 0.0015]\n"
-        "                                 compare selection hint vs CorridorKey alpha; print hole regions as JSON\n"
-        "  patch-ck-holes --plate <file> --hint <file> --alpha <file> --output <file> [--models-dir D]\n"
-        "                                 [--device cpu|cuda] [--object-matte <file>] [--trimap-erode N --trimap-dilate N]\n"
-        "                                 detect selection/alpha holes, generate a confirmed object matte (SAM 3.1 +\n"
-        "                                 ViTMatte; or supplied --object-matte test hook) and patch the alpha\n"
         "  pack-aov --output <pattern> --first N --last N --layer <name>=<matte pattern> [--layer ...] [--bits 16|32]\n"
         "                                 merge matte sequences into one multi-layer EXR AOV bundle (RGBA per layer)\n"
         "  tokenize \"text\" ...            print CLIP-BPE token ids (context 32) - debug/parity\n"
@@ -253,109 +246,6 @@ static int cmdCombine(const std::map<std::string, std::vector<std::string>>& o, 
         written++;
     }
     std::cout << "combine-mattes: " << written << " frame(s) from " << seqs.size() << " input(s) -> " << outPat << "\n";
-    return 0;
-}
-
-// ------------------------------------------------------------------ detect-ck-holes / patch-ck-holes
-static CkHoleParams ckHoleParamsFromOpts(const std::map<std::string, std::vector<std::string>>& o) {
-    CkHoleParams p;
-    p.mismatch = (float)optd(o, "mismatch", p.mismatch);
-    p.deficitAlpha = (float)optd(o, "deficit-alpha", p.deficitAlpha);
-    p.partialAlpha = (float)optd(o, "partial-alpha", p.partialAlpha);
-    p.minPartialFrac = (float)optd(o, "min-partial-frac", p.minPartialFrac);
-    p.minAreaFrac = (float)optd(o, "min-area-frac", p.minAreaFrac);
-    p.confirmCoverage = (float)optd(o, "confirm-coverage", p.confirmCoverage);
-    p.samMarginPx = opti(o, "sam-margin", p.samMarginPx);
-    p.patchDilatePx = opti(o, "patch-dilate", p.patchDilatePx);
-    p.patchFeatherPx = opti(o, "patch-feather", p.patchFeatherPx);
-    p.trimapErode = (float)optd(o, "trimap-erode", p.trimapErode);
-    p.trimapDilate = (float)optd(o, "trimap-dilate", p.trimapDilate);
-    p.vitmattePad = (float)optd(o, "vitmatte-pad", p.vitmattePad);
-    return p;
-}
-
-static int cmdDetectCkHoles(const std::map<std::string, std::vector<std::string>>& o) {
-    const std::string hintPath = opt1(o, "hint");
-    const std::string alphaPath = opt1(o, "alpha");
-    const std::string outPath = opt1(o, "output", "");
-    if (hintPath.empty() || alphaPath.empty())
-        throw std::runtime_error("detect-ck-holes: --hint and --alpha are required");
-    int hw = 0, hh = 0, aw = 0, ah = 0;
-    std::vector<float> hint = readGrayRaw(hintPath, &hw, &hh);
-    std::vector<float> alpha = readGrayRaw(alphaPath, &aw, &ah);
-    if (hw != aw || hh != ah) throw std::runtime_error("detect-ck-holes: hint/alpha size mismatch");
-    CkHoleParams p = ckHoleParamsFromOpts(o);
-    CkHoleAnalysis ha = detectCkHoleComponents(hint, alpha, hw, hh, p);
-    if (!outPath.empty()) {
-        std::vector<float> mask((size_t)hw * hh, 0.0f);
-        for (const auto& c : ha.components) {
-            for (int y = c.y0; y < c.y1; ++y)
-                for (int x = c.x0; x < c.x1; ++x)
-                    if (c.mask[(size_t)(y - c.y0) * (size_t)(c.x1 - c.x0) + (size_t)(x - c.x0)])
-                        mask[(size_t)y * (size_t)hw + (size_t)x] = 1.0f;
-        }
-        const auto parent = std::filesystem::path(outPath).parent_path();
-        if (!parent.empty()) std::filesystem::create_directories(parent);
-        WriteOptions wo; wo.bits = 16; wo.gray_channel = "Y";
-        writeGray(outPath, hw, hh, mask, wo);
-    }
-    std::ostringstream js;
-    js << "{\"ok\":true,\"width\":" << hw << ",\"height\":" << hh << ",\"components\":[";
-    long long totalPx = 0;
-    for (size_t k = 0; k < ha.components.size(); ++k) {
-        const auto& c = ha.components[k];
-        totalPx += c.area;
-        if (k) js << ",";
-        js << "{\"x0\":" << c.x0 << ",\"y0\":" << c.y0 << ",\"x1\":" << c.x1 << ",\"y1\":" << c.y1
-           << ",\"area\":" << c.area << ",\"partial_frac\":" << std::fixed << std::setprecision(4) << c.partialFrac << "}";
-    }
-    js << "],\"hole_pixels\":" << totalPx << "}";
-    std::cout << "detect-ck-holes: " << js.str() << "\n";
-    return 0;
-}
-
-static int cmdPatchCkHoles(const std::map<std::string, std::vector<std::string>>& o) {
-    const std::string hintPath = opt1(o, "hint");
-    const std::string alphaPath = opt1(o, "alpha");
-    const std::string outPath = opt1(o, "output");
-    const std::string platePath = opt1(o, "plate", "");
-    const std::string mattePath = opt1(o, "object-matte", "");
-    if (hintPath.empty() || alphaPath.empty() || outPath.empty())
-        throw std::runtime_error("patch-ck-holes: --hint, --alpha and --output are required");
-    int hw = 0, hh = 0, aw = 0, ah = 0;
-    std::vector<float> hint = readGrayRaw(hintPath, &hw, &hh);
-    std::vector<float> alpha = readGrayRaw(alphaPath, &aw, &ah);
-    if (hw != aw || hh != ah) throw std::runtime_error("patch-ck-holes: hint/alpha size mismatch");
-    CkHoleParams params = ckHoleParamsFromOpts(o);
-    CkPatchResult res;
-    if (!mattePath.empty()) {
-        int mw = 0, mh = 0;
-        std::vector<float> om = readGrayRaw(mattePath, &mw, &mh);
-        if (mw != hw || mh != hh) throw std::runtime_error("patch-ck-holes: object matte size mismatch");
-        res = applyCkHoleMatte(hint, alpha, om, hw, hh, params);
-    } else {
-        if (platePath.empty()) throw std::runtime_error("patch-ck-holes: --plate is required unless --object-matte is supplied");
-        ImageF img = readImage(platePath, ReadOptions{});
-        if (img.w != hw || img.h != hh) throw std::runtime_error("patch-ck-holes: plate size does not match hint/alpha");
-        const std::string models = opt1(o, "models-dir", defaultModelsDir());
-        const bool use_cuda = opt1(o, "device", "cpu") == "cuda";
-        const int threads = opti(o, "threads", 6);
-        auto& env = OrtRuntime::get();
-        Sam31 sam(env, models + "/sam31", use_cuda, threads);
-        VitMatte vit(env, models + "/vitmatte/vitmatte-small.onnx", use_cuda, threads);
-        res = patchCkHoleFrame(img, hint, alpha, sam, vit, params, CancelFn{});
-    }
-    for (const auto& l : res.logs) std::cout << l << "\n";
-    const auto parent = std::filesystem::path(outPath).parent_path();
-    if (!parent.empty()) std::filesystem::create_directories(parent);
-    WriteOptions wo;
-    wo.bits = std::filesystem::path(outPath).extension() == ".exr" ? 32 : 0;
-    wo.gray_channel = "Y";
-    writeGray(outPath, hw, hh, alpha, wo);
-    std::cout << "patch-ck-holes: {\"ok\":true,\"hole_components\":" << res.holeComponents
-              << ",\"confirmed\":" << res.confirmedComponents << ",\"skipped\":" << res.skippedComponents
-              << ",\"patched_pixels\":" << res.patchedPixels << ",\"sam_ms\":" << std::fixed << std::setprecision(1) << res.samMs
-              << ",\"matte_ms\":" << res.matteMs << ",\"sam_tiles\":" << res.samTiles << "}\n";
     return 0;
 }
 
@@ -767,8 +657,6 @@ int main(int argc, char** argv) {
         if (cmd == "format-test") return cmdFormatTest(o);
         if (cmd == "combine-mattes") return cmdCombine(o, pos);
         if (cmd == "scan-chroma") return cmdScanChroma(o, pos);
-        if (cmd == "detect-ck-holes") return cmdDetectCkHoles(o);
-        if (cmd == "patch-ck-holes") return cmdPatchCkHoles(o);
         if (cmd == "pack-aov") return cmdPackAov(o, pos);
         if (cmd == "ocio") return cmdOcio(o, pos);
         if (cmd == "tokenize") return cmdTokenize(o, pos);
