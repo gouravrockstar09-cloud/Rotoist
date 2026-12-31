@@ -472,4 +472,71 @@ ChromaInfo buildForegroundHint(const float* rgb, int w, int h, std::vector<float
     return info;
 }
 
+HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, int h, std::vector<float>& alpha) {
+    HintRepairInfo out;
+    if (w <= 0 || h <= 0) return out;
+    const size_t n = (size_t)w * (size_t)h;
+    if (hint.size() != n || alpha.size() != n) return out;
+    const int r = std::max(2, (int)std::lround(0.002 * (double)std::max(w, h)));
+    // Horizontal erosion of the foreground hint (hint > 0.5) with clipped window (image border treated as
+    // foreground, matching the offline validation with OpenCV erode default border).
+    std::vector<uint8_t> hcore(n, 0);
+    std::vector<int> pref((size_t)w + 1, 0);
+    for (int y = 0; y < h; ++y) {
+        pref[0] = 0;
+        const size_t row = (size_t)y * (size_t)w;
+        for (int x = 0; x < w; ++x) pref[(size_t)x + 1] = pref[(size_t)x] + (hint[row + (size_t)x] > 0.5f ? 1 : 0);
+        for (int x = 0; x < w; ++x) {
+            const int x0 = std::max(0, x - r), x1 = std::min(w - 1, x + r);
+            if (pref[(size_t)x1 + 1] - pref[(size_t)x0] == x1 - x0 + 1) hcore[row + (size_t)x] = 1;
+        }
+    }
+    // Vertical erosion + partial-alpha candidates (0.35 <= alpha < 0.92).
+    std::vector<uint8_t> cand(n, 0);
+    std::vector<int> vpref((size_t)h + 1, 0);
+    for (int x = 0; x < w; ++x) {
+        vpref[0] = 0;
+        for (int y = 0; y < h; ++y) vpref[(size_t)y + 1] = vpref[(size_t)y] + (hcore[(size_t)y * (size_t)w + (size_t)x] ? 1 : 0);
+        for (int y = 0; y < h; ++y) {
+            const int y0 = std::max(0, y - r), y1 = std::min(h - 1, y + r);
+            if (vpref[(size_t)y1 + 1] - vpref[(size_t)y0] != y1 - y0 + 1) continue;
+            const size_t i = (size_t)y * (size_t)w + (size_t)x;
+            if (alpha[i] >= 0.35f && alpha[i] < 0.92f) cand[i] = 1;
+        }
+    }
+    // Connected components (4-neighbour); keep large partial-alpha reflection holes only.
+    const int minArea = std::max(1, (int)std::lround(0.0015 * (double)n));
+    std::vector<uint8_t> vis(n, 0);
+    std::vector<size_t> stack, comp;
+    for (size_t s = 0; s < n; ++s) {
+        if (!cand[s] || vis[s]) continue;
+        stack.clear();
+        comp.clear();
+        stack.push_back(s);
+        vis[s] = 1;
+        while (!stack.empty()) {
+            const size_t p = stack.back();
+            stack.pop_back();
+            comp.push_back(p);
+            const int x = (int)(p % (size_t)w), y = (int)(p / (size_t)w);
+            if (x > 0) { const size_t q = p - 1; if (cand[q] && !vis[q]) { vis[q] = 1; stack.push_back(q); } }
+            if (x + 1 < w) { const size_t q = p + 1; if (cand[q] && !vis[q]) { vis[q] = 1; stack.push_back(q); } }
+            if (y > 0) { const size_t q = p - (size_t)w; if (cand[q] && !vis[q]) { vis[q] = 1; stack.push_back(q); } }
+            if (y + 1 < h) { const size_t q = p + (size_t)w; if (cand[q] && !vis[q]) { vis[q] = 1; stack.push_back(q); } }
+        }
+        if ((int)comp.size() < minArea) continue;
+        bool changed = false;
+        for (size_t p : comp) {
+            const float v = std::max(alpha[p], clamp01(hint[p]));
+            if (v > alpha[p] + 1e-4f) {
+                alpha[p] = v;
+                out.repairedPixels++;
+                changed = true;
+            }
+        }
+        if (changed) out.components++;
+    }
+    return out;
+}
+
 } // namespace rotoist

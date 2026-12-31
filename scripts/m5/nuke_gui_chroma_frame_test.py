@@ -1084,9 +1084,9 @@ def after_subject_hint_flow(gh):
         sel = json.loads(str(gh["selection_json"].value() or "{}"))
         ho = sel.get("hint_object") or {}
         hmask = CACHE + "_hint/analysis/selection/hint_subject.png"
-        check("CF19 chroma keyer = CorridorKey + subject hint builds keying plan immediately at Viewer frame 3 (prompt fg_hint per-frame foreground, CorridorKey keying hint_quality 0.85, no ViTMatte object matte)",
+        check("CF19 chroma keyer = CorridorKey + subject hint builds keying plan immediately at Viewer frame 3 (prompt fg_hint per-frame foreground, CorridorKey keying hint_quality 0.60, no ViTMatte object matte)",
               (ss.get("gs") or {}).get("hint") == "subject" and ss.get("ref") == 3 and ss.get("prompt") == "fg_hint"
-              and ss.get("refiner") == "corridorkey" and abs(float(ss.get("hq", 0.0)) - 0.85) < 1e-6
+              and ss.get("refiner") == "corridorkey" and abs(float(ss.get("hq", 0.0)) - 0.60) < 1e-6
               and ss.get("label") == "CorridorKey (auto subject hint)"
               and str(ss.get("mask_rel") or "").endswith("hint_subject.png"),
               "sel=%s" % ss)

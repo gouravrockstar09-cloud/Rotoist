@@ -226,8 +226,7 @@ Run reports `CorridorKey backend not available`.
    reader nodes beside the Rotoist node.
 
 For chroma-key shots, the `chroma keyer` selector offers `CorridorKey (key screen)`, `CorridorKey + chroma hint`
-(automated rough foreground hint per frame) and `CorridorKey + subject hint` (auto-detected subject hint:
-Rough = SAM mask hint, Standard/Best = ViTMatte -> CorridorKey). All keying modes auto-detect the frames containing the
+(automated rough foreground hint per frame) and `CorridorKey + subject hint` (per-frame rough full-foreground keying hint with reviewed seed frame, reflection protection, hint quality 0.60 + targeted reflection-hole repair). All keying modes auto-detect the frames containing the
 screen and compute only that keying range (probe -> plate window -> `rotoist_cli scan-chroma`). See
 [`USER_GUIDE.md`](USER_GUIDE.md) and [`POLISH_REPORT.md`](POLISH_REPORT.md) section 6.
 

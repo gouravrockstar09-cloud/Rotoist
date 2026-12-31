@@ -47,4 +47,17 @@ ChromaInfo buildChromaHint(const float* rgb, int w, int h, std::vector<float>& h
 ChromaInfo buildForegroundHint(const float* rgb, int w, int h, std::vector<float>& hint,
                                const std::vector<float>* protectMask = nullptr);
 
+struct HintRepairInfo {
+    int repairedPixels = 0;
+    int components = 0;
+};
+
+// Subject-hint reflection-hole repair (post CorridorKey alpha, subject-hint keying only).
+// Finds large partial-alpha components inside the eroded foreground hint interior (pixels deep inside hint
+// foreground = 1, where CorridorKey output is partially transparent, e.g. a blue-tinted door reflection) and
+// lifts alpha toward the hint. Low-alpha screen gaps (model confident background) and thin foreground edges are
+// left untouched. Thresholds scale with image size (erosion radius = 0.002 * max(w,h), min component area =
+// 0.15% of frame, alpha in [0.35, 0.92)).
+HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, int h, std::vector<float>& alpha);
+
 } // namespace rotoist

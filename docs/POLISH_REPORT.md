@@ -355,3 +355,21 @@ New real bake `7ffcc3faaf0f9970` (16:08, ref 17) finally carried `mask_file = an
 - f33 background gets cleaner at 0.85: right screen `compA` 0.252 -> **0.223**, gap `compB` 0.532 -> **0.522**; character 0.999 unchanged; global 0.950 -> 0.954.
 - No regressions at hq 0.85 on other key frames: f16 reflection comp2 **0.999** (same), f17 comp2 **0.999** (same), f32 reflection compC **0.989 -> 0.999**, f32 background compA 0.267 -> 0.236, compB 0.557 -> 0.537, character 0.999.
 - Tests after change: `test_plan.py` 22/22, `test_selector_backend.py` 25/25, polish subset 15/15.
+
+### 7.6.5 Post-1.3.0 refinement: revert subject hint to 0.60 + targeted reflection-hole repair
+
+Raising subject-hint trust to 0.85 fixed the f33 reflection strip but also softened normal foreground edges slightly compared with the chroma-hint 0.60 result. The refinement keeps the sharper 0.60 keying and repairs only the under-trusted reflection holes after CorridorKey.
+
+| Area | Change |
+|---|---|
+| Subject hint trust | `rotoist_plan.py` subject branch `hint_quality` **0.85 -> 0.60** (same as chroma hint; `carry_hint = false`; no-hint/object-matte unchanged). |
+| Engine repair | New `repairHintReflectionHoles()` in `src/core/chroma.cpp`, called from `mergeCkOutputs` for subject-hint (`promptType = fg_hint`) jobs only, before post-processing/export. Finds connected partial-alpha components (`0.35 <= alpha < 0.92`) deep inside the foreground hint interior (hint > 0.5 eroded by `max(2, round(0.002 * max(w,h)))` px) with area >= 0.15% of the frame, and lifts alpha to `max(alpha, hint)`. Confident screen gaps (`alpha < 0.35`), thin foreground edges and other keying modes are untouched. Logs `CorridorKey: repaired reflection holes frame N (px, regions)`. |
+| Test hook + tests | `rotoist_cli repair-hint-alpha --hint --alpha --output`; new `test_progress.py` CH9 synthetic test (large hole repaired; small patch, confident gap, boundary rim, outside untouched). `nuke_polish_tests.py` CK9a/b, `nuke_gui_chroma_frame_test.py` CF19, `test_selector_backend.py` B17 updated to expect 0.60. |
+| Docs | README, USER_GUIDE, SETUP updated to hint quality 0.60 + targeted reflection-hole repair (release notes v1.3.0 remain the historical record of the published v1.3.0 assets). |
+
+**Real-data validation (read-only cached job `cd45e7f3a7a0b0cb`, 6054x3192, chroma hq0.60 alpha + per-frame hint):**
+- f33: **473,837 px (2.45% of frame) in 1 region** repaired; repaired region mean alpha **0.639 -> 1.000** (hq0.85 reference region mean 0.991); left reflection column box mean **0.600 -> 0.890**; edges outside the repaired hole keep the sharper hq0.60 alpha.
+- f32: **648,392 px (3.36%) in 1 region**; region mean **0.783 -> 0.999** (hq0.85 0.994).
+- f30: **33,653 px (0.17%) in 1 region**; region mean **0.782 -> 0.997** (hq0.85 0.882).
+- No change on f16, f17, f20, f25, f36, f40 (**0 px repaired**), confirming the area/erosion thresholds target only the real reflection holes.
+- Tests: `test_progress.py` **34/34** (incl. CH9), `test_plan.py` **22/22**, `test_selector_backend.py` **25/25**, `test_combine.py` **4/4**.

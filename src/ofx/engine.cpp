@@ -363,6 +363,8 @@ static std::string computeJobHash(const JobSpec& spec, const Sequence& seq, int 
         if (!spec.maskFile.empty()) addFileIdentity(h, "maskfile", spec.maskFile);
     }
     h.update("ref=" + std::to_string(refFrame) + "|track=" + (spec.track ? "1" : "0") + "\n");
+    // subject-hint post-keying reflection-hole repair (invalidate pre-repair subject-hint alpha caches)
+    if (spec.promptType == "fg_hint") h.update("fg_hint_reflection_repair=1\n");
     h.update("refiner=" + spec.refiner + "|" + spec.vitmatteModel + "|" + f2s(spec.trimapErode) + "|" + f2s(spec.trimapDilate) + "|" +
              f2s(spec.vitmattePad) + "|hair=" + (spec.hairPass ? "1" : "0") + "|guide=" + (spec.guide ? "1" : "0") + "\n");
     h.update("post=" + f2s(spec.feather) + "|" + f2s(spec.growShrinkPx) + "|" + f2s(spec.black) + "|" + f2s(spec.white) + "|" + f2s(spec.gamma) + "|" +
@@ -1055,7 +1057,8 @@ static CkJobSpec makeCkJobSpec(const JobSpec& spec, const ResolvedJob& rj, bool 
 // copies CK alpha outputs (full-frame index order) into the per-frame alpha cache (+ post); also copies CK
 // cutout (despilled linear foreground + alpha) into fg/fg.<frame>.exr when Output mode = RGBA cutout.
 static void mergeCkOutputs(const ResolvedJob& rj, const std::string& alphaDir, const std::string& cutoutDir, JobCallbacks& cb, JobResult& res,
-                           const std::function<void(const std::string&)>& report) {
+                           const std::function<void(const std::string&)>& report,
+                           const std::function<void(const std::string&)>& log) {
     const JobSpec& spec = rj.spec;
     const int N = (int)rj.seq.frames.size();
     std::vector<float> prevAlpha;
@@ -1093,6 +1096,26 @@ static void mergeCkOutputs(const ResolvedJob& rj, const std::string& alphaDir, c
                 alpha = std::move(raw);
             } else {
                 throw std::runtime_error("CorridorKey alpha size mismatch at frame " + std::to_string(f) + " (" + std::to_string(aw) + "x" + std::to_string(ah) + ")");
+            }
+            // Subject-hint keying: repair partial-alpha reflection holes inside the foreground hint interior
+            // (e.g. blue-tinted door reflection where the explicit hint is foreground=1 but CorridorKey at
+            // hint_quality 0.60 leaves it semi-transparent). Chroma/no-hint/object modes are untouched.
+            if (spec.promptType == "fg_hint") {
+                char hb[64]; std::snprintf(hb, sizeof hb, "hint.%06d.exr", i);
+                const std::string hp = (fs::path(rj.jobDir) / "ck" / "hint" / hb).generic_string();
+                if (fileExists(hp)) {
+                    int hw = 0, hh = 0;
+                    std::vector<float> hint = readGrayRaw(hp, &hw, &hh);
+                    if (hw == meta.w && hh == meta.h) {
+                        HintRepairInfo ri = repairHintReflectionHoles(hint, meta.w, meta.h, alpha);
+                        if (ri.repairedPixels > 0) {
+                            char lb[220];
+                            std::snprintf(lb, sizeof lb, "CorridorKey: repaired reflection holes frame %d (%d px, %d region%s)",
+                                          f, ri.repairedPixels, ri.components, ri.components == 1 ? "" : "s");
+                            log(lb);
+                        }
+                    }
+                }
             }
             ImageF guideImg;
             const ImageF* guidePtr = nullptr;
@@ -1495,7 +1518,7 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
                 if (cr.alphaDir.empty()) throw std::runtime_error("CorridorKey finished without an alpha output folder");
                 if (spec.outputMode == "cutout" && cr.cutoutDir.empty()) throw std::runtime_error("CorridorKey finished without a cutout output folder (cutout requested)");
                 doneUnits += N;
-                mergeCkOutputs(rj, cr.alphaDir, cr.cutoutDir, cb, res, [&](const std::string& s) { report(s); });
+                mergeCkOutputs(rj, cr.alphaDir, cr.cutoutDir, cb, res, [&](const std::string& s) { report(s); }, log);
                 if (!spec.keepIntermediates) {
                     fs::remove_all(ckDir, ec);
                     log("CorridorKey: staging + raw outputs deleted (Keep intermediates off)");

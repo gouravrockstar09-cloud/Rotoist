@@ -80,6 +80,8 @@ static void usage() {
         "                                 --hint-out writes the auto-chroma foreground hint frames (EXR/PNG)\n"
         "                                 --foreground-hint-out writes per-frame rough full-foreground keying hints (EXR/PNG)\n"
         "                                 --foreground-protect-mask <pattern> unions a tracked reflection-protection mask\n"
+        "  repair-hint-alpha --hint <file> --alpha <file> --output <file>\n"
+        "                                 repair partial-alpha reflection holes inside a foreground hint interior (test hook)\n"
         "  pack-aov --output <pattern> --first N --last N --layer <name>=<matte pattern> [--layer ...] [--bits 16|32]\n"
         "                                 merge matte sequences into one multi-layer EXR AOV bundle (RGBA per layer)\n"
         "  tokenize \"text\" ...            print CLIP-BPE token ids (context 32) - debug/parity\n"
@@ -246,6 +248,27 @@ static int cmdCombine(const std::map<std::string, std::vector<std::string>>& o, 
         written++;
     }
     std::cout << "combine-mattes: " << written << " frame(s) from " << seqs.size() << " input(s) -> " << outPat << "\n";
+    return 0;
+}
+
+// ------------------------------------------------------------------ repair-hint-alpha (subject-hint reflection repair test hook)
+static int cmdRepairHintAlpha(const std::map<std::string, std::vector<std::string>>& o) {
+    const std::string hintPath = opt1(o, "hint");
+    const std::string alphaPath = opt1(o, "alpha");
+    const std::string outPath = opt1(o, "output");
+    if (hintPath.empty() || alphaPath.empty() || outPath.empty())
+        throw std::runtime_error("repair-hint-alpha: --hint, --alpha and --output are required");
+    int hw = 0, hh = 0, aw = 0, ah = 0;
+    std::vector<float> hint = readGrayRaw(hintPath, &hw, &hh);
+    std::vector<float> alpha = readGrayRaw(alphaPath, &aw, &ah);
+    if (hw != aw || hh != ah)
+        throw std::runtime_error("repair-hint-alpha: hint/alpha size mismatch");
+    HintRepairInfo ri = repairHintReflectionHoles(hint, hw, hh, alpha);
+    const auto parent = std::filesystem::path(outPath).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+    WriteOptions wo; wo.bits = 16; wo.gray_channel = "Y";
+    writeGray(outPath, hw, hh, alpha, wo);
+    std::cout << "repair-hint-alpha: " << ri.repairedPixels << " px in " << ri.components << " region(s) -> " << outPath << "\n";
     return 0;
 }
 
@@ -657,6 +680,7 @@ int main(int argc, char** argv) {
         if (cmd == "format-test") return cmdFormatTest(o);
         if (cmd == "combine-mattes") return cmdCombine(o, pos);
         if (cmd == "scan-chroma") return cmdScanChroma(o, pos);
+        if (cmd == "repair-hint-alpha") return cmdRepairHintAlpha(o);
         if (cmd == "pack-aov") return cmdPackAov(o, pos);
         if (cmd == "ocio") return cmdOcio(o, pos);
         if (cmd == "tokenize") return cmdTokenize(o, pos);
