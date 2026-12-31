@@ -257,9 +257,11 @@ def main():
     alpha9 = np.zeros((H9, W9), dtype=np.float32)
     alpha9[20:220, 20:220] = 1.0
     alpha9[60:160, 80:140] = 0.6       # large reflection hole (6000 px) -> repaired to hint
+    alpha9[100:120, 100:120] = 0.05    # low-alpha core embedded in the reflection hole -> repaired with it
+    alpha9[20:60, 125:135] = 0.6       # partial bridge to hint boundary; its 2px boundary rim is filled by expansion
     alpha9[40:50, 40:50] = 0.6         # small patch (100 px < min area) -> untouched
     alpha9[150:200, 160:200] = 0.05    # confident background gap inside hint -> untouched
-    alpha9[20:22, 60:140] = 0.6        # partial-alpha rim on hint boundary (outside eroded core) -> untouched
+    alpha9[20:22, 60:110] = 0.6        # unconnected partial-alpha rim on hint boundary (outside core) -> untouched
     for name9, arr9 in (("hint", hint9), ("alpha", alpha9)):
         Image.fromarray(_u8(arr9)).save(os.path.join(rpdir, name9 + ".png"))
     rpout = os.path.join(rpdir, "repaired.png")
@@ -271,19 +273,23 @@ def main():
         _arr9 = np.asarray(_im9)
         _a9 = _arr9.astype(np.float32) / (65535.0 if _arr9.dtype == np.uint16 else 255.0)
         rp_ok = (float(_a9[80:140, 90:130].mean()) > 0.98        # reflection hole repaired to ~1
+                 and float(_a9[105:115, 105:115].mean()) > 0.98   # embedded low-alpha core repaired with it
                  and float(_a9[42:48, 42:48].mean()) < 0.7        # small patch stays 0.6
                  and float(_a9[160:190, 165:195].mean()) < 0.1    # background gap stays ~0.05
-                 and float(_a9[20:22, 70:130].mean()) < 0.7       # boundary rim stays 0.6
+                 and float(_a9[20:22, 70:110].mean()) < 0.7       # unconnected boundary rim stays 0.6
+                 and float(_a9[20:22, 127:133].mean()) > 0.98     # connected hole rim filled by geodesic expansion
                  and float(_a9[100:130, 30:60].mean()) > 0.98     # foreground stays 1
                  and float(_a9[0:10, 0:10].mean()) < 0.01)        # outside stays 0
-        rp_detail = "hole=%.3f small=%.3f gap=%.3f rim=%.3f fg=%.3f" % (
-            float(_a9[80:140, 90:130].mean()), float(_a9[42:48, 42:48].mean()),
-            float(_a9[160:190, 165:195].mean()), float(_a9[20:22, 70:130].mean()),
+        rp_detail = "hole=%.3f core=%.3f bridge_rim=%.3f small=%.3f gap=%.3f edge_rim=%.3f fg=%.3f" % (
+            float(_a9[80:140, 90:130].mean()), float(_a9[105:115, 105:115].mean()),
+            float(_a9[20:22, 127:133].mean()),
+            float(_a9[42:48, 42:48].mean()),
+            float(_a9[160:190, 165:195].mean()), float(_a9[20:22, 70:110].mean()),
             float(_a9[100:130, 30:60].mean()))
     except Exception as exc:
         rp_ok = False
         rp_detail = "repair output read error: %s" % exc
-    check("CH9 C++ subject-hint reflection-hole repair: large partial-alpha hole deep in foreground lifted to hint; small/gap/boundary/outside untouched",
+    check("CH9 C++ subject-hint reflection-hole repair: large alpha-deficit hole deep in foreground (with embedded low-alpha core + connected rim) lifted to hint; small/unconnected/gap/outside untouched",
           rr9.returncode == 0 and rp_ok, "rc=%s | %s" % (rr9.returncode, rp_detail))
 
     # ---- auto-tune configuration

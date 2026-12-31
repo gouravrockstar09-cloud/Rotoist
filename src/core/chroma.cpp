@@ -491,7 +491,9 @@ HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, 
             if (pref[(size_t)x1 + 1] - pref[(size_t)x0] == x1 - x0 + 1) hcore[row + (size_t)x] = 1;
         }
     }
-    // Vertical erosion + partial-alpha candidates (0.35 <= alpha < 0.92).
+    // Vertical erosion + alpha-deficit candidates (alpha < 0.92). Low-alpha holes embedded in a partial-alpha
+    // reflection region are included; component acceptance below rejects components that are mostly confident
+    // background (alpha < 0.35), so real screen gaps stay background.
     std::vector<uint8_t> cand(n, 0);
     std::vector<int> vpref((size_t)h + 1, 0);
     for (int x = 0; x < w; ++x) {
@@ -501,13 +503,18 @@ HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, 
             const int y0 = std::max(0, y - r), y1 = std::min(h - 1, y + r);
             if (vpref[(size_t)y1 + 1] - vpref[(size_t)y0] != y1 - y0 + 1) continue;
             const size_t i = (size_t)y * (size_t)w + (size_t)x;
-            if (alpha[i] >= 0.35f && alpha[i] < 0.92f) cand[i] = 1;
+            if (alpha[i] < 0.92f) cand[i] = 1;
         }
     }
-    // Connected components (4-neighbour); keep large partial-alpha reflection holes only.
+    // Connected components (4-neighbour); keep large alpha-deficit reflection holes only. A component qualifies
+    // when at least half of its pixels are partial-alpha (0.35 <= alpha < 0.92): a reflection hole with embedded
+    // low-alpha core is repaired as one region, while a mostly confident-background gap (e.g. real screen gap
+    // inside the hint) is left untouched.
     const int minArea = std::max(1, (int)std::lround(0.0015 * (double)n));
     std::vector<uint8_t> vis(n, 0);
-    std::vector<size_t> stack, comp;
+    std::vector<uint8_t> fillMask(n, 0);
+    std::vector<size_t> stack, comp, seeds;
+    int acceptedComponents = 0;
     for (size_t s = 0; s < n; ++s) {
         if (!cand[s] || vis[s]) continue;
         stack.clear();
@@ -525,16 +532,47 @@ HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, 
             if (y + 1 < h) { const size_t q = p + (size_t)w; if (cand[q] && !vis[q]) { vis[q] = 1; stack.push_back(q); } }
         }
         if ((int)comp.size() < minArea) continue;
-        bool changed = false;
+        int partial = 0;
+        for (size_t p : comp) if (alpha[p] >= 0.35f) ++partial;
+        if (partial * 2 < (int)comp.size()) continue;   // mostly confident background -> real screen gap
+        ++acceptedComponents;
         for (size_t p : comp) {
+            fillMask[p] = 1;
+            seeds.push_back(p);
+        }
+    }
+    if (!seeds.empty()) {
+        // Geodesic expansion from the accepted hole through the remaining alpha-deficit pixels inside the hint
+        // foreground (up to 2*r steps), so the under-trusted rim between the eroded core and the hint boundary is
+        // repaired too and no semi-transparent outline/halo remains around the reflection area.
+        std::vector<size_t> frontier = std::move(seeds), next;
+        const int maxSteps = 2 * r;
+        for (int step = 0; step < maxSteps && !frontier.empty(); ++step) {
+            next.clear();
+            for (size_t p : frontier) {
+                const int x = (int)(p % (size_t)w), y = (int)(p / (size_t)w);
+                auto tryAdd = [&](size_t q) {
+                    if (!fillMask[q] && hint[q] > 0.5f && alpha[q] < 0.92f) {
+                        fillMask[q] = 1;
+                        next.push_back(q);
+                    }
+                };
+                if (x > 0) tryAdd(p - 1);
+                if (x + 1 < w) tryAdd(p + 1);
+                if (y > 0) tryAdd(p - (size_t)w);
+                if (y + 1 < h) tryAdd(p + (size_t)w);
+            }
+            frontier.swap(next);
+        }
+        for (size_t p = 0; p < n; ++p) {
+            if (!fillMask[p]) continue;
             const float v = std::max(alpha[p], clamp01(hint[p]));
             if (v > alpha[p] + 1e-4f) {
                 alpha[p] = v;
                 out.repairedPixels++;
-                changed = true;
             }
         }
-        if (changed) out.components++;
+        out.components = acceptedComponents;
     }
     return out;
 }

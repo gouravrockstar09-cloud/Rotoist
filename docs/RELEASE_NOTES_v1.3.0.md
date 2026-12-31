@@ -9,8 +9,9 @@ keying-range detection.
 
 > **Post-release refinement (main after `v1.3.0`):** the published `v1.3.0` assets use subject-hint
 > `hint_quality = 0.85`. Main now keeps the sharper `0.60` subject-hint keying and repairs large
-> partial-alpha reflection holes deep inside the foreground hint interior after CorridorKey
-> (`repairHintReflectionHoles`); see `docs/POLISH_REPORT.md` section 7.6.5.
+> alpha-deficit reflection holes deep inside the foreground hint interior after CorridorKey
+> (`repairHintReflectionHoles`, including embedded low-alpha cores and the connected hint-foreground
+> rim); see `docs/POLISH_REPORT.md` section 7.6.5.
 
 ## Highlights
 
