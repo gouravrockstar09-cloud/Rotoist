@@ -13,6 +13,10 @@ There are no manual fine-tune settings. An embedded **Progress** tab in the node
 resume, keeps the last done/error/cancelled state); the node previews a cached matte and **Create Reads** builds a
 display-ready multi-layer AOV reader (`Read_<node>_Mattes`; Shuffle any available matte) beside it.
 
+> **Picture tutorial:** see [`TUTORIAL.md`](TUTORIAL.md) for a step-by-step visual walkthrough with
+> screenshots (generated random-shape demo clips, no project footage), including the current
+> subject-hint reflection-protection workflow (hint quality 0.85, tracked protection mask, manual Add edits).
+
 - Program root: `C:\Rotoist`
 - Nuke command: **`Nodes ▸ Rotoist ▸ Rotoist`** (creates the simple Group node)
 - Loader folder: `%USERPROFILE%\.nuke\Rotoist` (`menu.py`, `rotoist_nuke.py`, `rotoist_simple.py`,
