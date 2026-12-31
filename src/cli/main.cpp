@@ -30,7 +30,7 @@
 using namespace rotoist;
 
 #ifndef ROTOIST_VERSION
-#define ROTOIST_VERSION "1.2.0"
+#define ROTOIST_VERSION "1.3.0"
 #endif
 
 // Locate the program root from the executable location: walk up until a folder with engine/ck_worker.py or

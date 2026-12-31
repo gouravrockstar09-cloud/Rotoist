@@ -1,4 +1,4 @@
-# Rotoist 1.2.0 - Setup Guide
+# Rotoist 1.3.0 - Setup Guide
 
 End-to-end setup for **Rotoist**, a native OpenFX matte tool for Foundry **Nuke 17.1** on Windows.
 For the daily workflow see [`USER_GUIDE.md`](USER_GUIDE.md); for the overview see [`../README.md`](../README.md).
@@ -47,12 +47,12 @@ It installs in place into the repo folder.
    and copies the tracked files into the install folder (re-running updates them in place, keeping models/envs/dist).
 3. **Licences**: displays the third-party model licence summary (SAM License, ViTMatte, BiRefNet, classifier) and asks
    you to type `Y` to accept before downloading models (`-AcceptLicenses` for unattended runs).
-4. **Engine bundle**: downloads `Rotoist-1.2.0-ofx-bundle.zip` from the GitHub release, verifies its SHA-256 against
+4. **Engine bundle**: downloads `Rotoist-1.3.0-ofx-bundle.zip` from the GitHub release, verifies its SHA-256 against
    `checksums.txt`, extracts it to `<install folder>\dist\ofx\Rotoist.ofx.bundle` (OFX plugin, runtime DLLs,
    `rotoist_cli.exe` in `Contents\Win64`, licences in `Contents\Resources\Licenses`).
 5. **Python 3.12 helper env**: creates `tools\refenv` and installs `tools\requirements-runtime.txt`
    (`numpy`, `pillow`, `onnxruntime-gpu`).
-6. **Models**: downloads `Rotoist-1.2.0-models-exported.zip` (SHA-256 verified) for ViTMatte S/B ONNX, BiRefNet guide
+6. **Models**: downloads `Rotoist-1.3.0-models-exported.zip` (SHA-256 verified) for ViTMatte S/B ONNX, BiRefNet guide
    ONNX and the classifier; fetches **SAM 3.1** from Hugging Face (`promc/sam3.1-onnx`) with SHA-256 verification;
    copies model licence texts to `models\Licenses\`. The optional legacy `sam3` text set (~1.7 GB) is skipped unless
    `-Full` / `-WithSam3Text` is passed. `-Verify` runs a full SHA-256 audit at the end.
@@ -150,7 +150,7 @@ tools\refenv\Scripts\python.exe tools\fetch_models.py --download --set sam31
 tools\refenv\Scripts\python.exe tools\fetch_models.py --download --set sam3
 # optional verification
 tools\refenv\Scripts\python.exe tools\fetch_models.py --verify --files all
-# exported sets: either extract Rotoist-1.2.0-models-exported.zip from the release into the repo root,
+# exported sets: either extract Rotoist-1.3.0-models-exported.zip from the release into the repo root,
 # or export locally with the full requirements env:
 $env:PYTHONPATH = "C:\Rotoist\tools\_ref"
 tools\refenv\Scripts\python.exe tools\export_vitmatte_onnx.py
@@ -277,14 +277,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make_release.ps1
 
 `make_release.ps1` creates in `release\`:
 
-- `Rotoist-1.2.0-ofx-bundle.zip` - `dist\ofx\Rotoist.ofx.bundle` (Rotoist.ofx, runtime DLLs, `rotoist_cli.exe`,
+- `Rotoist-1.3.0-ofx-bundle.zip` - `dist\ofx\Rotoist.ofx.bundle` (Rotoist.ofx, runtime DLLs, `rotoist_cli.exe`,
   `Contents\Resources\Licenses` including `LICENSE.txt`)
-- `Rotoist-1.2.0-models-exported.zip` - `models\{vitmatte,birefnet,classifier,Licenses}` + `manifest.json`
+- `Rotoist-1.3.0-models-exported.zip` - `models\{vitmatte,birefnet,classifier,Licenses}` + `manifest.json`
 - `Rotoist-Setup.cmd` - copy of `install.cmd` (standalone launcher)
 - `checksums.txt` - SHA-256 lines for the three files above
 
-Upload all four as GitHub Release assets for tag `v1.2.0` (the bootstrap downloads from
-`https://github.com/gouravrockstar09-cloud/Rotoist/releases/download/v1.2.0/...` and verifies `checksums.txt`).
+Upload all four as GitHub Release assets for tag `v1.3.0` (the bootstrap downloads from
+`https://github.com/gouravrockstar09-cloud/Rotoist/releases/download/v1.3.0/...` and verifies `checksums.txt`).
 
 ## 9. Troubleshooting
 
@@ -295,7 +295,7 @@ Upload all four as GitHub Release assets for tag `v1.2.0` (the bootstrap downloa
 | Release asset SHA-256 mismatch | Delete `<install folder>\cache\setup\<asset>.zip` and re-run; check your download/proxy is not modifying the file |
 | `Model licence acceptance is required in a non-interactive session` | Re-run with `-AcceptLicenses` (and `-AcceptCorridorKeyLicense` for CorridorKey) |
 | `Rotoist tools Python not found` | Re-run `install.cmd` (creates `tools\refenv`), or create the venv manually (section 3.2) |
-| `Analysis helper failed to start` / models missing | Run `tools\refenv\Scripts\python.exe tools\fetch_models.py --verify --files all`, then re-run `install.cmd` (or `--download --set sam31`); exported sets come from `Rotoist-1.2.0-models-exported.zip` or `tools\export_*_onnx.py` |
+| `Analysis helper failed to start` / models missing | Run `tools\refenv\Scripts\python.exe tools\fetch_models.py --verify --files all`, then re-run `install.cmd` (or `--download --set sam31`); exported sets come from `Rotoist-1.3.0-models-exported.zip` or `tools\export_*_onnx.py` |
 | Selector shows `SAM CPU (slow)` | CUDA provider could not initialise (check NVIDIA driver + CUDA/cuDNN DLLs from Nuke 17.1); CPU works but is slow |
 | `CorridorKey backend not found or incomplete` | Re-run `install.cmd -AcceptCorridorKeyLicense` (installs into `<install folder>\third_party\CorridorKey2.0`) or use `-CKBackend <folder>` / **Nodes > Rotoist > Set CorridorKey backend.**; verify `corridorkey\runtime.py`, `weights\`, `vfms\` and the Python env exist |
 | CorridorKey weights download failed | Re-run `install.cmd -AcceptCorridorKeyLicense` (resumes; CorridorKey's `download_weights.py` skips existing files); check Hugging Face / GCS access and disk space (~5 GB) |
@@ -308,10 +308,12 @@ Upload all four as GitHub Release assets for tag `v1.2.0` (the bootstrap downloa
 | Document | Contents |
 |---|---|
 | [`../README.md`](../README.md) | Overview, install, controls, selector, auto planner, cache layout, build & verification summary |
-| [`USER_GUIDE.md`](USER_GUIDE.md) | Artist user guide: node panel, Selector wizard, quality/auto plan, v1.2.0 hints & keying range, CLI, troubleshooting |
+| [`USER_GUIDE.md`](USER_GUIDE.md) | Artist user guide: node panel, Selector wizard, quality/auto plan, hints & keying range, CLI, troubleshooting |
+| [`TUTORIAL.md`](TUTORIAL.md) | Picture walkthrough with generated random-shape demo screenshots (no project frames) |
 | [`SETUP.md`](SETUP.md) | This setup guide (requirements, one-command install, manual/developer setup, CorridorKey, verify, uninstall, release) |
 | [`FORMATS.md`](FORMATS.md) | Input/output formats, colour handling, EXR details |
-| [`POLISH_REPORT.md`](POLISH_REPORT.md) | Polish pass + v1.2.0 automated hints / auto keying range report & verification numbers |
+| [`POLISH_REPORT.md`](POLISH_REPORT.md) | Polish pass + v1.2.0/v1.3.0 automated hints, subject-hint reflection protection & auto keying range report |
+| [`RELEASE_NOTES_v1.3.0.md`](RELEASE_NOTES_v1.3.0.md) | v1.3.0 release notes and asset list |
 | [`M5_REPORT.md`](M5_REPORT.md), [`M5_PLAN.md`](M5_PLAN.md) | Simple-workflow milestone report and plan |
 | [`M0_REPORT.md`](M0_REPORT.md) ... [`M4_REPORT.md`](M4_REPORT.md), [`M25_REPORT.md`](M25_REPORT.md) | Earlier milestone reports |
 | [`LICENSES.md`](LICENSES.md), [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md), [`INSPIRATION.md`](INSPIRATION.md) | Licences, notices, consulted projects |

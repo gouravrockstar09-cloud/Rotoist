@@ -1,6 +1,6 @@
 # Rotoist - Third-Party Notices
 
-Rotoist 1.2.0 is a native C++ OpenFX plugin for Foundry Nuke 17.1 (Windows). Rotoist's own source code
+Rotoist 1.3.0 is a native C++ OpenFX plugin for Foundry Nuke 17.1 (Windows). Rotoist's own source code
 and documentation are licensed under the **Apache License, Version 2.0** (see `LICENSE` and `NOTICE`),
 except where a file says otherwise. Third-party components keep their own licences, summarised here.
 Full licence texts are in `licenses\` and are copied into

@@ -1,4 +1,4 @@
-# Rotoist 1.2.0 — User Guide
+# Rotoist 1.3.0 — User Guide
 
 Rotoist is a native OFX matte tool for Foundry Nuke 17.1 (Windows). The public workflow is a **simple Group node**:
 
@@ -434,7 +434,7 @@ Logs: `<cache>/logs/rotoist_simple.log`, `combine.log`, `analysis_stderr.log`; e
 
 ---
 
-## 9. Limitations (v1.2.0)
+## 9. Limitations (v1.3.0)
 
 - **No manual fine-tune controls** on the simple node: trimap, hair/guide, post, OCIO/per-layer colour, format/
   bit depth, cutout/despill, CK window/low-VRAM/internal-resolution settings live in the hidden engine (previously the
@@ -514,11 +514,12 @@ US$20M revenue need paid seats). The CorridorKey 2.0 Nuke plugin was consulted f
 - Refuses to run while Nuke is open (close Nuke first). Interactive runs ask `Update now? [Y/n]`; pass `-Yes` for scripts, `-NoPause` to skip the final prompt, `-Dir <folder>` for a custom install location. A checksum/download/doctor failure rolls back the source snapshot and previous engine bundle.
 - Note: dev git checkouts (`.git` present) are not overwritten by the updater; use `git pull`/`scripts\build.ps1` there.
 
-### Next update changes
+### v1.3.0 changes (subject hint, keying variants, AOV, tutorial)
 
 - **Bake completion Nuke dialog fixed:** post-bake preview/reader refresh is deferred out of the progress timer callback and Read `reload` is queued, avoiding Nuke's modal `I'm already executing something else` after completion when the Viewer shows the Rotoist node.
 - **Keying matte variants:** keying output paths include hint + quality (`out/keying/<hint>_<quality>/...`); trying chroma hint / subject hint / other quality writes a separate preserved variant instead of replacing the earlier matte. Same hint+quality reruns update only that variant.
 - **Create Reads AOV bundle reader:** one `Read_<node>_Mattes` reader carries every available matte as an RGBA AOV layer in `work/aov/mattes.####.exr`; default/current matte is RGB=A, all layers accessible via Shuffle. `rotoist_cli pack-aov` builds the bundle.
-- **Artist-assisted subject-hint review:** choose/confirm the subject-hint seed before the expensive bake. In `CorridorKey + subject hint` mode the Selector shows a **Subject hint seed** panel: suggested frames from the keyed span (ranked by visible-screen coverage), the current seed frame/mask coverage, a preview overlay, and risk warnings (partial/head/hand mask, heavy border clipping, low confidence, seed outside keyed span). Click a suggested frame (or type any keyed frame number and press **Analyze frame**) — the Selector switches the displayed frame to that seed frame and runs SAM on it, using its own `analysis/hint_frames/` preview file so the main reference image is not overwritten; the frame label shows **showing hint seed frame N** while **Reference frame** stays the selection frame. Use **Try next hint candidate**, or draw a manual hint with Box/Click and refine with Shift/Alt-click. The seed frame is saved separately as `hint_object.frame` + `confirmed`; reruns reuse it without re-detecting when the Viewer frame changes. In the GUI, pressing Run on an unconfirmed subject hint opens the Selector review instead of starting a long bake; headless runs auto-detect and log any warnings.
-- **Subject-hint Best speed + cancellation/resume:** the SAM 3.1 session is released before ViTMatte hint generation, hint tiling is capped (4x4) with a single coarse context pass for the hair consensus, and each hint frame logs its duration/tile count. Completed plate/hint frames are checkpointed and reused after Cancel/restart. Cancel is cooperative inside the ViTMatte tile loop (seconds, not after all hint frames); the node/Progress tab shows Cancelling until the engine bake thread acknowledges and exits.
+- **Subject hint = per-frame rough full-foreground keying guide:** `CorridorKey + subject hint` uses `Prompt = Foreground hint (CK)` + `Refiner_mode = CorridorKey`, `hint_quality = 0.85`, `carry_hint = false` (no ViTMatte object matte, no full-foreground SAM tracking). Per frame the engine starts from the chroma foreground hint and unions a SAM-tracked reflection-protection mask (object-verified on the seed frame with `grid=6, max=16` proposals; main backdrop never protected; real screen gaps stay background) so blue/green reflections on a door/set stay foreground. Manual **Click/Box/Shift Add** edits on the seed preview are unioned into the tracked protection mask; legacy v1 foreground seeds are invalidated and rebuilt.
+- **Subject-hint seed review:** suggested seed frames + any-frame **Analyze frame**, mask overlay preview, **Re-detect foreground hint**, and confirmation before bake; the seed frame (`hint_object.frame`) is stored separately from the reference frame and reused on reruns. Unconfirmed seeds open the Selector in GUI; headless runs auto-detect. Completed plate/hint frames are checkpointed and reused after Cancel/restart.
+- **Picture tutorial + release notes:** see [`TUTORIAL.md`](TUTORIAL.md) for the visual walkthrough (random-shape demo screenshots, no project footage) and [`RELEASE_NOTES_v1.3.0.md`](RELEASE_NOTES_v1.3.0.md).
 - **Updater:** `Rotoist-Update.cmd` + `scripts\bootstrap_rotoist.ps1 -Update / -Check`; bootstrap incremental fixes (requirements changes trigger `pip install`, engine bundle marker uses SHA-256 instead of version string).

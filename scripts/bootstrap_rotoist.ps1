@@ -17,10 +17,10 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$script:Version = '1.2.0'
+$script:Version = '1.3.0'
 $script:RepoSlug = 'gouravrockstar09-cloud/Rotoist'
 $script:Branch = 'main'
-$script:ReleaseTag = 'v1.2.0'
+$script:ReleaseTag = 'v1.3.0'
 $script:AssetOfx = "Rotoist-$($script:Version)-ofx-bundle.zip"
 $script:AssetModels = "Rotoist-$($script:Version)-models-exported.zip"
 $script:DefaultReleaseBase = "https://github.com/$($script:RepoSlug)/releases/download/$($script:ReleaseTag)"

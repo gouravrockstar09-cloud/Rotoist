@@ -5,11 +5,11 @@
 #   release\Rotoist-Setup.cmd                     copy of install.cmd (standalone setup launcher)
 #   release\checksums.txt                         sha256sum-style lines for the three files above
 #
-# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make_release.ps1 [-Version 1.2.0]
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make_release.ps1 [-Version 1.3.0]
 param(
     [string]$ProgramRoot = '',
     [string]$OutDir = '',
-    [string]$Version = '1.2.0'
+    [string]$Version = '1.3.0'
 )
 $ErrorActionPreference = 'Stop'
 if (-not $ProgramRoot) { $ProgramRoot = Split-Path $PSScriptRoot -Parent }

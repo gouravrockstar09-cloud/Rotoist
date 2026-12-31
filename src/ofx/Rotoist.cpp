@@ -1218,7 +1218,7 @@ static const std::vector<PD>& paramTable() {
         {"Progress", PT::Double, kPageCache, "Bake progress 0..1.", 0, 0.0, "", true, 0.0, 1.0},
 
         // ---- Diagnostics
-        {"Version", PT::Str, kPageDiag, "Plugin version.", 0, 0, "Rotoist 1.2.0  ·  com.vfxtoolset.rotoist", false, 0, 0, {}, 1},
+        {"Version", PT::Str, kPageDiag, "Plugin version.", 0, 0, "Rotoist 1.3.0  ·  com.vfxtoolset.rotoist", false, 0, 0, {}, 1},
         {"Models", PT::Str, kPageDiag, "Model set availability (Models folder).", 0, 0, "", false, 0, 0, {}, 1},
         {"ORT / CUDA", PT::Str, kPageDiag, "ONNX Runtime version + execution providers in this process.", 0, 0, "press 'Refresh diagnostics' to probe ONNX Runtime", false, 0, 0, {}, 1},
         {"OIIO formats", PT::Str, kPageDiag, "OpenImageIO read / write format lists of the loaded OIIO build.", 0, 0, "", false, 0, 0, {}, 1},

@@ -1,6 +1,6 @@
 # Rotoist - Licences & Compliance
 
-Rotoist 1.2.0's own source code and documentation are licensed under the **Apache License, Version 2.0**
+Rotoist 1.3.0's own source code and documentation are licensed under the **Apache License, Version 2.0**
 (`LICENSE`, `NOTICE`, SPDX: `Apache-2.0`). Third-party components keep their own licences, listed below.
 Full notice texts are in `licenses\` and are copied into
 `dist\ofx\Rotoist.ofx.bundle\Contents\Resources\Licenses\` for the bundled runtime libraries; model
@@ -54,7 +54,7 @@ is linked or copied into Rotoist. The runtime helper environment installs `numpy
 
 What the one-command installer downloads:
 
-- **Exported models zip** (`Rotoist-1.2.0-models-exported.zip`): ViTMatte S/B ONNX, BiRefNet HR-matting ONNX
+- **Exported models zip** (`Rotoist-1.3.0-models-exported.zip`): ViTMatte S/B ONNX, BiRefNet HR-matting ONNX
   (+ `.data`), classifier ONNX + labels, `manifest.json`, and `models\Licenses\` copies of the model licences.
 - **Hosted SAM 3.1** via `tools\fetch_models.py --download --set sam31` directly from Hugging Face
   (`promc/sam3.1-onnx`) with SHA-256 verification; `models\Licenses\` carries the SAM License copy.

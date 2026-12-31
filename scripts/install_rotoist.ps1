@@ -64,7 +64,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$Version = '1.2.0'
+$Version = '1.3.0'
 function Fwd([string]$p) { return ($p -replace '\\', '/') }
 function NormPath([string]$p) { return (($p -replace '/', '\').TrimEnd('\')).ToLowerInvariant() }
 function Write-Utf8NoBom([string]$path, [string]$text) {

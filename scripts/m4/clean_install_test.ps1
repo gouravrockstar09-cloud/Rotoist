@@ -80,15 +80,15 @@ try {
     $r = Run-Cmd $install @('-NukeUserDir', $nukeDir, '-VerifyModels')
     $loader = Join-Path $nukeDir 'Rotoist'
     Check 'C1 install exits 0' ($r.code -eq 0) "exit=$($r.code)"
-    Check 'C1 output: doctor PASS + version 1.2.0' ($r.out -match 'installed version 1\.2\.0' -and $r.out -match 'doctor: PASS') ($r.out -split "`n" | Where-Object { $_ -match 'doctor:|installed version' } | Select-Object -First 3) -join ' | '
+    Check 'C1 output: doctor PASS + version 1.3.0' ($r.out -match 'installed version 1\.3\.0' -and $r.out -match 'doctor: PASS') ($r.out -split "`n" | Where-Object { $_ -match 'doctor:|installed version' } | Select-Object -First 3) -join ' | '
     $filesOk = $true
     foreach ($f in 'menu.py', 'rotoist_nuke.py', 'rotoist_simple.py', 'rotoist_selector.py', 'rotoist_plan.py', 'rotoist_monitor.py', 'rotoist_config.json', 'install_state.json') {
         if (-not (Test-Path -LiteralPath (Join-Path $loader $f))) { $filesOk = $false }
     }
     Check 'C1 loader files created in temp .nuke\Rotoist (incl. simple/selector/plan)' $filesOk
     $cfg = Get-Content -LiteralPath (Join-Path $loader 'rotoist_config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    Check 'C1 config: version 1.2.0, new program root, models, OFX, auto-detected CK' (
-        $cfg.version -eq '1.2.0' -and (NormPath $cfg.program_root) -eq (NormPath $ProgramRoot) -and
+    Check 'C1 config: version 1.3.0, new program root, models, OFX, auto-detected CK' (
+        $cfg.version -eq '1.3.0' -and (NormPath $cfg.program_root) -eq (NormPath $ProgramRoot) -and
         (NormPath $cfg.models_dir) -eq (NormPath (Join-Path $ProgramRoot 'models')) -and
         (NormPath $cfg.ofx_dir) -eq (NormPath (Join-Path $ProgramRoot 'dist\ofx')) -and
         (NormPath $cfg.corridorkey_backend) -eq (NormPath $ckReal) -and

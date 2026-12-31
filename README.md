@@ -1,4 +1,4 @@
-# Rotoist 1.2.0
+# Rotoist 1.3.0
 
 **Rotoist** is a native OpenFX matte tool for Foundry Nuke 17.1 (Windows) with a deliberately simple, cache-folder-first
 workflow:
@@ -21,7 +21,7 @@ The old 60-knob native OFX node is retired from the Nodes menu — the native pl
 node as the hidden compute engine (SAM 3.1, SAM 3 text, ViTMatte, BiRefNet, CorridorKey, post, OCIO, cache).
 
 - Program root: `C:\Rotoist`
-- Version: **1.2.0** · plan `BUILD_PLAN.md` v1.6.0 · M0–M5 complete
+- Version: **1.3.0** · plan `BUILD_PLAN.md` v1.6.0 · M0–M5 complete
 - Bundle: `dist\ofx\Rotoist.ofx.bundle` (`Rotoist.ofx` + runtime DLLs + `Contents\Resources\Licenses`)
 
 ## What you see (simple node)
@@ -80,8 +80,8 @@ Both reuses the same per-object results. Outputs are EXR single-channel `A`, hal
   `Cancel`; green **Bake complete** state with `Open in Viewer`; red error state with log tail; amber Cancelled; idle
   shows Ready/last result. Driven by the hidden `progress_json` snapshot. The node panel shows a compact multi-line
   progress bar in `status`; node graph shows a `▰▰▰▰▱▱▱▱ 62% · obj 1/2` badge and tile-colour pulse.
-- **Automatic keying range (v1.2.0):** chroma keying selections (all CorridorKey keying modes) first probe ~9 evenly spaced downscaled frames (internal `Reformat_probe` → `Write_probe` PNGs; short ranges of 12 frames or fewer skip the probe), cache the plate only for the candidate window, then run `rotoist_cli scan-chroma` over the cached plate EXRs (C++ detector matching the Python one) to find the exact keying span. Engine, SAM tracking, ViTMatte and CorridorKey run only on that span; outputs exist only for the span (`out/keying/<hint>_<quality>/<hint>_<quality>.####.exr` inside the keying range); the range is cached in `analysis/keying_range.json` (with a `detector_version`; older cached spans are recomputed after detector updates) + `run_state.json` so same-plan reruns skip probe/scan and resume. No screen found → full node range is cached/keyed with a warning; if the reference frame falls outside the span it is clamped to the span start. Status/plan report `keying range A–B (N of M frames)`.
-- **CorridorKey automated hints (v1.2.0):** selectable from the Selector keying bar (**No hint** / **Chroma hint** / **Subject hint**) or the node's **chroma keyer** preset. *chroma hint* – native engine `Prompt = Auto chroma hint (CK)` computes a rough foreground hint matte per frame (1 = keep, 0 = screen; adaptive blue/green threshold on staged plates, or the strict pale-backdrop colour profile when the screen is a pale partial backdrop, coherent components – grey-blue hats/clothing stay foreground – soft edge) and stages it as `ck/hint/hint.%06d.exr`; manifest `corridorkey.hint_from = "auto-chroma"` / `hint_frames = true`. *subject hint* – **keying only, no object matte**: Rough/Standard/Best all use `Prompt = Foreground hint (CK)` + `Refiner_mode = CorridorKey` (hint quality 0.85, `carry_hint = false`); manifest `hint_from = "foreground"`. Per frame the engine uses the chroma screen foreground as base and unions a SAM-tracked reflection-protection mask (object-verified on the seed frame; main backdrop never protected; manual foreground Add edits on the seed preview are unioned into the protection mask) so blue/green reflections on a door/set stay foreground while real screen gaps stay background. Frames without a screen get an all-foreground hint (never empty). The seed preview/protection mask are saved under `analysis/selection/` for review. See `docs/TUTORIAL.md` for the picture walkthrough.
+- **Automatic keying range (since v1.2.0):** chroma keying selections (all CorridorKey keying modes) first probe ~9 evenly spaced downscaled frames (internal `Reformat_probe` → `Write_probe` PNGs; short ranges of 12 frames or fewer skip the probe), cache the plate only for the candidate window, then run `rotoist_cli scan-chroma` over the cached plate EXRs (C++ detector matching the Python one) to find the exact keying span. Engine, SAM tracking, ViTMatte and CorridorKey run only on that span; outputs exist only for the span (`out/keying/<hint>_<quality>/<hint>_<quality>.####.exr` inside the keying range); the range is cached in `analysis/keying_range.json` (with a `detector_version`; older cached spans are recomputed after detector updates) + `run_state.json` so same-plan reruns skip probe/scan and resume. No screen found → full node range is cached/keyed with a warning; if the reference frame falls outside the span it is clamped to the span start. Status/plan report `keying range A–B (N of M frames)`.
+- **CorridorKey automated hints (since v1.2.0):** selectable from the Selector keying bar (**No hint** / **Chroma hint** / **Subject hint**) or the node's **chroma keyer** preset. *chroma hint* – native engine `Prompt = Auto chroma hint (CK)` computes a rough foreground hint matte per frame (1 = keep, 0 = screen; adaptive blue/green threshold on staged plates, or the strict pale-backdrop colour profile when the screen is a pale partial backdrop, coherent components – grey-blue hats/clothing stay foreground – soft edge) and stages it as `ck/hint/hint.%06d.exr`; manifest `corridorkey.hint_from = "auto-chroma"` / `hint_frames = true`. *subject hint* – **keying only, no object matte**: Rough/Standard/Best all use `Prompt = Foreground hint (CK)` + `Refiner_mode = CorridorKey` (hint quality 0.85, `carry_hint = false`); manifest `hint_from = "foreground"`. Per frame the engine uses the chroma screen foreground as base and unions a SAM-tracked reflection-protection mask (object-verified on the seed frame; main backdrop never protected; manual foreground Add edits on the seed preview are unioned into the protection mask) so blue/green reflections on a door/set stay foreground while real screen gaps stay background. Frames without a screen get an all-foreground hint (never empty). The seed preview/protection mask are saved under `analysis/selection/` for review. See `docs/TUTORIAL.md` for the picture walkthrough.
 - **Artist-assisted subject-hint review (next update):** Before a CorridorKey + subject hint bake, the Selector opens/reviews the hint seed: suggested frames ranked by visible-screen coverage, any-frame Analyze spinbox, mask overlay preview, `Re-detect foreground hint`, the review panel previews the per-frame foreground hint at the chosen frame (suggested frames, any-frame Analyze spinbox, Re-detect foreground hint) and warns only for degenerate foreground masks or frames outside the keyed span. Manual paint edits on one seed frame are not used by the bake because the hint is computed per frame (no single-object tracking). Clicking a suggested frame renders and analyzes that frame in the Selector on its own preview path (`analysis/hint_frames/`) without overwriting the main reference image; the seed frame is stored separately from the Viewer/reference frame (`hint_object.frame`, `confirmed`) and reused on reruns (reopening or re-saving a confirmed seed is idempotent, and a stale node selection recovers the confirmed on-disk selection instead of looping back into review); in the GUI, Run Rotoist on an unconfirmed subject hint opens the Selector instead of baking immediately (headless runs still auto-detect with the same warnings in the log).
 - **Subject-hint hint stage performance + cooperative Cancel (next update):** after mask tracking the SAM 3.1 session is
   released before ViTMatte hints run (no 16 GB VRAM saturation with SAM + ViTMatte Base + BiRefNet); full-res hint tiling is
@@ -170,8 +170,8 @@ The installer will:
 1. Check Nuke 17.1, an NVIDIA GPU and disk space, and ensure Python 3.12 is available (installs it per-user with
    `winget` if missing).
 2. Download the Rotoist source (standalone mode) and the SHA-256-verified release assets:
-   `Rotoist-1.2.0-ofx-bundle.zip` (OFX plugin + DLLs + `rotoist_cli.exe` + licences) and
-   `Rotoist-1.2.0-models-exported.zip` (ViTMatte, BiRefNet guide, classifier + `models\Licenses\`).
+   `Rotoist-1.3.0-ofx-bundle.zip` (OFX plugin + DLLs + `rotoist_cli.exe` + licences) and
+   `Rotoist-1.3.0-models-exported.zip` (ViTMatte, BiRefNet guide, classifier + `models\Licenses\`).
 3. Create the Python helper environment `tools\refenv` and install `tools\requirements-runtime.txt`.
 4. Download **SAM 3.1** from Hugging Face (`promc/sam3.1-onnx`, SHA-256 verified) and show model licence notices for
    acceptance. Default install skips the optional legacy `sam3` text set (use `-Full` to include it).
@@ -218,6 +218,8 @@ A step-by-step visual walkthrough with screenshots is in **[docs/TUTORIAL.md](do
 It covers adding the node, object selection, the automatic quality plan, green/blue-screen keying
 (including the subject-hint reflection protection review), baking, and Create Reads. All tutorial
 screenshots use generated random-shape demo clips - no project footage.
+
+What changed in this version: **[docs/RELEASE_NOTES_v1.3.0.md](docs/RELEASE_NOTES_v1.3.0.md)**.
 
 ![Rotoist Selector window with random demo shapes](docs/images/tutorial/02-selector-objects.png)
 
@@ -326,7 +328,7 @@ release\            local release assets built by scripts\make_release.ps1 (not 
 | M4 | Packaging, model fetcher, installer/doctor, clean install 19/19, suite 14/14, verify 25/25 (`docs\M4_REPORT.md`) |
 | **M5** | **Simple workflow**: planner 21/21, analysis helper 11/11, selector backend 14/14, combine 4/4, Nuke headless **25/25**, pixel verification **10/10**, GUI selector test (`docs\M5_REPORT.md`) |
 
-## Limitations / deferred (v1.2.0)
+## Limitations / deferred (v1.3.0)
 
 - **Advanced UI**: the simple node has no on-panel refiner/post/OCIO/format controls; the old complex OFX node is not
   in the menu (internals are hidden inside the Group). An Advanced mode can expose them later.

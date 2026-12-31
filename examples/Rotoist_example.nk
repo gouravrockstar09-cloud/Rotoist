@@ -206,7 +206,7 @@ push $N1436c000
   Keep_intermediates false
   Status idle
   Progress 0
-  Version "Rotoist 1.2.0  ·  com.vfxtoolset.rotoist"
+  Version "Rotoist 1.3.0  ·  com.vfxtoolset.rotoist"
   Models ""
   ORT_/_CUDA "press 'Refresh diagnostics' to probe ONNX Runtime"
   OIIO_formats ""
