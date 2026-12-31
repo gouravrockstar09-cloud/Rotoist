@@ -246,9 +246,12 @@ def main():
         fg_detail = "foreground hint read error: %s" % exc
     check("CH8 C++ per-frame full-foreground hint: no-screen all foreground; protected reflection stays foreground; unverified screen patch/backdrop stay screen",
           rr8.returncode == 0 and fg_ok, "rc=%s | %s" % (rr8.returncode, fg_detail))
-    # CH9: subject-hint reflection-hole repair: large partial-alpha components deep inside hint foreground are
-    # lifted toward the hint; small components, confident background gaps, hint-boundary rims and outside stay put.
-    rpdir = os.path.join(M5, "repair_cli")
+    # CH9: new CorridorKey hole-patch approach:
+    #  (a) detect selection-vs-CK alpha holes inside the hint foreground (large partial-alpha hole with an
+    #      embedded low-alpha core + near-opaque rim), rejecting confident-background gaps (real screen gaps);
+    #  (b) patch through a supplied object matte with coverage confirmation + gated union, and skip when the
+    #      object matte does not confirm the hole.
+    rpdir = os.path.join(M5, "hole_patch_cli")
     shutil.rmtree(rpdir, ignore_errors=True)
     os.makedirs(rpdir, exist_ok=True)
     H9, W9 = 240, 320
@@ -256,28 +259,69 @@ def main():
     hint9[20:220, 20:220] = 1.0
     alpha9 = np.zeros((H9, W9), dtype=np.float32)
     alpha9[20:220, 20:220] = 1.0
-    alpha9[60:160, 80:140] = 0.6       # large reflection hole (6000 px) -> repaired to hint
-    alpha9[100:120, 100:120] = 0.05    # low-alpha core embedded in the reflection hole -> repaired with it
-    alpha9[20:60, 125:135] = 0.94      # near-opaque 0.94 bridge to hint boundary; its 2px rim is filled by expansion
-    alpha9[40:50, 40:50] = 0.6         # small patch (100 px < min area) -> untouched
-    alpha9[150:200, 160:200] = 0.05    # confident background gap inside hint -> untouched
-    alpha9[20:22, 60:110] = 0.6        # unconnected partial-alpha rim on hint boundary (outside core) -> untouched
+    alpha9[60:160, 80:140] = 0.6       # large partial-alpha CK hole (6000 px) -> detected
+    alpha9[100:120, 100:120] = 0.05    # embedded low-alpha core -> part of the same hole
+    alpha9[20:60, 125:135] = 0.94      # near-opaque 0.94 bridge to the hint boundary
+    alpha9[40:50, 40:50] = 0.6         # small patch (100 px < min area) -> ignored
+    alpha9[150:200, 160:200] = 0.05    # confident background gap inside hint -> rejected (not a CK hole)
+    alpha9[20:22, 60:110] = 0.6        # unconnected boundary rim -> ignored
     for name9, arr9 in (("hint", hint9), ("alpha", alpha9)):
         Image.fromarray(_u8(arr9)).save(os.path.join(rpdir, name9 + ".png"))
-    rpout = os.path.join(rpdir, "repaired.png")
-    rr9 = subprocess.run([cli, "repair-hint-alpha", "--hint", os.path.join(rpdir, "hint.png"),
-                          "--alpha", os.path.join(rpdir, "alpha.png"), "--output", rpout],
+
+    def _cli_json(r, prefix):
+        for ln in reversed((r.stdout or "").splitlines()):
+            if ln.startswith(prefix):
+                try:
+                    return json.loads(ln[len(prefix):].strip())
+                except Exception:
+                    return None
+        return None
+
+    rr9a = subprocess.run([cli, "detect-ck-holes", "--hint", os.path.join(rpdir, "hint.png"),
+                           "--alpha", os.path.join(rpdir, "alpha.png"), "--output", os.path.join(rpdir, "holes.png")],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    _det9 = _cli_json(rr9a, "detect-ck-holes:")
+    _c9 = (_det9 or {}).get("components") or []
+    # Confident-background-only gap: selection says foreground, CK alpha ~0.05 (real screen gap like f20) -> 0 holes.
+    gapdir = os.path.join(M5, "hole_patch_gap_cli")
+    shutil.rmtree(gapdir, ignore_errors=True)
+    os.makedirs(gapdir, exist_ok=True)
+    hintg = np.ones((H9, W9), dtype=np.float32)
+    alphag = np.ones((H9, W9), dtype=np.float32)
+    alphag[60:160, 80:140] = 0.05
+    Image.fromarray(_u8(hintg)).save(os.path.join(gapdir, "hint.png"))
+    Image.fromarray(_u8(alphag)).save(os.path.join(gapdir, "alpha.png"))
+    rr9g = subprocess.run([cli, "detect-ck-holes", "--hint", os.path.join(gapdir, "hint.png"),
+                           "--alpha", os.path.join(gapdir, "alpha.png")],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    _detg = _cli_json(rr9g, "detect-ck-holes:")
+    ch9a_ok = (rr9a.returncode == 0 and _det9 is not None and len(_c9) == 1
+               and int(_c9[0].get("area", 0)) > 6000 and float(_c9[0].get("partial_frac", 0)) > 0.8
+               and int((_det9 or {}).get("hole_pixels", 0)) > 6000
+               and rr9g.returncode == 0 and _detg is not None and len(_detg.get("components") or []) == 0)
+    check("CH9a C++ detect-ck-holes: selection-vs-CK partial-alpha hole (with low-alpha core + 0.94 bridge) detected; confident-background screen gap rejected",
+          ch9a_ok, "det=%s | gap_det=%s" % (_det9, _detg))
+
+    matte9 = np.zeros((H9, W9), dtype=np.float32)
+    matte9[20:220, 20:220] = 1.0
+    matte_zero = np.zeros((H9, W9), dtype=np.float32)
+    for name9, arr9 in (("matte", matte9), ("matte_zero", matte_zero)):
+        Image.fromarray(_u8(arr9)).save(os.path.join(rpdir, name9 + ".png"))
+    rpout = os.path.join(rpdir, "patched.png")
+    rr9 = subprocess.run([cli, "patch-ck-holes", "--hint", os.path.join(rpdir, "hint.png"),
+                          "--alpha", os.path.join(rpdir, "alpha.png"),
+                          "--object-matte", os.path.join(rpdir, "matte.png"), "--output", rpout],
                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    _sum9 = _cli_json(rr9, "patch-ck-holes:")
     try:
-        _im9 = Image.open(rpout)
-        _arr9 = np.asarray(_im9)
+        _arr9 = np.asarray(Image.open(rpout))
         _a9 = _arr9.astype(np.float32) / (65535.0 if _arr9.dtype == np.uint16 else 255.0)
-        rp_ok = (float(_a9[80:140, 90:130].mean()) > 0.98        # reflection hole repaired to ~1
-                 and float(_a9[105:115, 105:115].mean()) > 0.98   # embedded low-alpha core repaired with it
-                 and float(_a9[42:48, 42:48].mean()) < 0.7        # small patch stays 0.6
-                 and float(_a9[160:190, 165:195].mean()) < 0.1    # background gap stays ~0.05
-                 and float(_a9[20:22, 70:110].mean()) < 0.7       # unconnected boundary rim stays 0.6
-                 and float(_a9[20:22, 127:133].mean()) > 0.98     # connected hole rim filled by geodesic expansion
+        rp_ok = (float(_a9[80:140, 90:130].mean()) > 0.98        # hole interior patched to object matte 1.0
+                 and float(_a9[105:115, 105:115].mean()) > 0.98   # embedded low-alpha core patched
+                 and float(_a9[20:22, 127:133].mean()) > 0.98     # connected boundary rim patched through gate
+                 and float(_a9[42:48, 42:48].mean()) < 0.7        # small patch ignored
+                 and float(_a9[160:190, 165:195].mean()) < 0.1    # confident background gap untouched
+                 and float(_a9[20:22, 70:110].mean()) < 0.7       # unconnected boundary rim untouched
                  and float(_a9[100:130, 30:60].mean()) > 0.98     # foreground stays 1
                  and float(_a9[0:10, 0:10].mean()) < 0.01)        # outside stays 0
         rp_detail = "hole=%.3f core=%.3f bridge_rim=%.3f small=%.3f gap=%.3f edge_rim=%.3f fg=%.3f" % (
@@ -288,9 +332,28 @@ def main():
             float(_a9[100:130, 30:60].mean()))
     except Exception as exc:
         rp_ok = False
-        rp_detail = "repair output read error: %s" % exc
-    check("CH9 C++ subject-hint reflection-hole repair: large alpha-deficit hole deep in foreground (embedded low-alpha core + near-opaque 0.94 rim) lifted to hint; small/unconnected/gap/outside untouched",
-          rr9.returncode == 0 and rp_ok, "rc=%s | %s" % (rr9.returncode, rp_detail))
+        rp_detail = "patch output read error: %s" % exc
+    rpout0 = os.path.join(rpdir, "patched_zero.png")
+    rr9b = subprocess.run([cli, "patch-ck-holes", "--hint", os.path.join(rpdir, "hint.png"),
+                           "--alpha", os.path.join(rpdir, "alpha.png"),
+                           "--object-matte", os.path.join(rpdir, "matte_zero.png"), "--output", rpout0],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    _sum9b = _cli_json(rr9b, "patch-ck-holes:")
+    try:
+        _arr0 = np.asarray(Image.open(rpout0))
+        _a0 = _arr0.astype(np.float32) / (65535.0 if _arr0.dtype == np.uint16 else 255.0)
+        reject_ok = (float(_a0[80:140, 90:130].mean()) < 0.7 and float(_a0[105:115, 105:115].mean()) < 0.7)
+        reject_detail = "hole=%.3f core=%.3f" % (float(_a0[80:140, 90:130].mean()), float(_a0[105:115, 105:115].mean()))
+    except Exception as exc:
+        reject_ok = False
+        reject_detail = "reject output read error: %s" % exc
+    check("CH9b C++ patch-ck-holes: confirmed object matte patches hole/core/gated rim through union; unconfirmed object matte is skipped and leaves CK alpha unchanged",
+          rr9.returncode == 0 and rp_ok and _sum9 is not None and int(_sum9.get("confirmed", 0)) == 1
+          and int(_sum9.get("patched_pixels", 0)) > 5000
+          and rr9b.returncode == 0 and reject_ok and _sum9b is not None
+          and int(_sum9b.get("confirmed", 0)) == 0 and int(_sum9b.get("skipped", 0)) == 1
+          and int(_sum9b.get("patched_pixels", -1)) == 0,
+          "rc=%s | %s | reject(%s)" % (rr9.returncode, rp_detail, reject_detail))
 
     # ---- auto-tune configuration
     ch = obj("character", "character", 2.9, 0.04, 0.03)

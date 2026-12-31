@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "chroma.h"
+#include "ck_patch.h"
 #include "sha256.h"
 #include <cstdlib>
 #include <ctime>
@@ -363,8 +364,8 @@ static std::string computeJobHash(const JobSpec& spec, const Sequence& seq, int 
         if (!spec.maskFile.empty()) addFileIdentity(h, "maskfile", spec.maskFile);
     }
     h.update("ref=" + std::to_string(refFrame) + "|track=" + (spec.track ? "1" : "0") + "\n");
-    // subject-hint post-keying reflection-hole repair v4 (invalidate pre-repair subject-hint alpha caches)
-    if (spec.promptType == "fg_hint") h.update("fg_hint_reflection_repair=4\n");
+    // subject-hint post-keying hole patch (selection-vs-CK holes -> SAM 3.1 + ViTMatte object matte)
+    if (spec.promptType == "fg_hint") h.update("fg_hint_ck_hole_patch=1\n");
     h.update("refiner=" + spec.refiner + "|" + spec.vitmatteModel + "|" + f2s(spec.trimapErode) + "|" + f2s(spec.trimapDilate) + "|" +
              f2s(spec.vitmattePad) + "|hair=" + (spec.hairPass ? "1" : "0") + "|guide=" + (spec.guide ? "1" : "0") + "\n");
     h.update("post=" + f2s(spec.feather) + "|" + f2s(spec.growShrinkPx) + "|" + f2s(spec.black) + "|" + f2s(spec.white) + "|" + f2s(spec.gamma) + "|" +
@@ -1057,8 +1058,7 @@ static CkJobSpec makeCkJobSpec(const JobSpec& spec, const ResolvedJob& rj, bool 
 // copies CK alpha outputs (full-frame index order) into the per-frame alpha cache (+ post); also copies CK
 // cutout (despilled linear foreground + alpha) into fg/fg.<frame>.exr when Output mode = RGBA cutout.
 static void mergeCkOutputs(const ResolvedJob& rj, const std::string& alphaDir, const std::string& cutoutDir, JobCallbacks& cb, JobResult& res,
-                           const std::function<void(const std::string&)>& report,
-                           const std::function<void(const std::string&)>& log) {
+                           const std::function<void(const std::string&)>& report) {
     const JobSpec& spec = rj.spec;
     const int N = (int)rj.seq.frames.size();
     std::vector<float> prevAlpha;
@@ -1096,27 +1096,6 @@ static void mergeCkOutputs(const ResolvedJob& rj, const std::string& alphaDir, c
                 alpha = std::move(raw);
             } else {
                 throw std::runtime_error("CorridorKey alpha size mismatch at frame " + std::to_string(f) + " (" + std::to_string(aw) + "x" + std::to_string(ah) + ")");
-            }
-            // Subject-hint keying: repair alpha-deficit reflection holes inside the foreground hint interior
-            // (e.g. blue-tinted door reflection where the explicit hint is foreground=1 but CorridorKey at
-            // hint_quality 0.60 leaves it semi-transparent, including embedded low-alpha cores). Chroma/no-hint/
-            // object modes are untouched.
-            if (spec.promptType == "fg_hint") {
-                char hb[64]; std::snprintf(hb, sizeof hb, "hint.%06d.exr", i);
-                const std::string hp = (fs::path(rj.jobDir) / "ck" / "hint" / hb).generic_string();
-                if (fileExists(hp)) {
-                    int hw = 0, hh = 0;
-                    std::vector<float> hint = readGrayRaw(hp, &hw, &hh);
-                    if (hw == meta.w && hh == meta.h) {
-                        HintRepairInfo ri = repairHintReflectionHoles(hint, meta.w, meta.h, alpha);
-                        if (ri.repairedPixels > 0) {
-                            char lb[220];
-                            std::snprintf(lb, sizeof lb, "CorridorKey: repaired reflection holes frame %d (%d px, %d region%s)",
-                                          f, ri.repairedPixels, ri.components, ri.components == 1 ? "" : "s");
-                            log(lb);
-                        }
-                    }
-                }
             }
             ImageF guideImg;
             const ImageF* guidePtr = nullptr;
@@ -1165,6 +1144,142 @@ static void mergeCkOutputs(const ResolvedJob& rj, const std::string& alphaDir, c
         }
         if (cb.frameReady) cb.frameReady(f);
     }
+}
+
+// Read a single-channel matte aligned to the frame metadata (raw CK outputs may be full-frame while the
+// plate has a data window). Mirrors mergeCkOutputs alpha alignment.
+static bool readGrayAlignedToMeta(const std::string& path, const ImageF& meta, std::vector<float>& out) {
+    int gw = 0, gh = 0;
+    std::vector<float> raw = readGrayRaw(path, &gw, &gh);
+    if (raw.empty()) return false;
+    const int fullW = std::max(meta.full_w, meta.w), fullH = std::max(meta.full_h, meta.h);
+    const int ox = meta.data_x - meta.full_x, oy = meta.data_y - meta.full_y;
+    if (gw == meta.w && gh == meta.h) { out = std::move(raw); return true; }
+    if (gw == fullW && gh == fullH) {
+        out.resize((size_t)meta.w * (size_t)meta.h);
+        for (int y = 0; y < meta.h; ++y) for (int x = 0; x < meta.w; ++x) {
+            const int sy = y + oy, sx = x + ox;
+            out[(size_t)y * meta.w + x] = (sy >= 0 && sy < fullH && sx >= 0 && sx < fullW) ? raw[(size_t)sy * fullW + sx] : 0.0f;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Cheap CPU detection pass over the raw CorridorKey alpha frames vs the per-frame foreground selection hint.
+static std::vector<int> findCkHoleFrames(const ResolvedJob& rj, const std::string& alphaDir, const CkHoleParams& hp,
+                                         const CancelFn& cancelled) {
+    std::vector<int> out;
+    const Sequence& seq = rj.seq;
+    const int N = (int)seq.frames.size();
+    for (int i = 0; i < N; ++i) {
+        throwIfCancelled(cancelled);
+        const int f = seq.frames[(size_t)i];
+        char hb[64], ab[64];
+        std::snprintf(hb, sizeof hb, "hint.%06d.exr", i);
+        std::snprintf(ab, sizeof ab, "alpha_%06d.exr", i);
+        const std::string hpPath = (fs::path(rj.jobDir) / "ck" / "hint" / hb).generic_string();
+        const std::string apPath = (fs::path(alphaDir) / ab).generic_string();
+        if (!fileExists(hpPath) || !fileExists(apPath)) continue;
+        ImageF meta = readImageInfo(framePath(seq, f));
+        std::vector<float> hint, alpha;
+        if (!readGrayAlignedToMeta(hpPath, meta, hint) || !readGrayAlignedToMeta(apPath, meta, alpha)) continue;
+        CkHoleAnalysis ha = detectCkHoleComponents(hint, alpha, meta.w, meta.h, hp);
+        if (!ha.components.empty()) out.push_back(i);
+    }
+    return out;
+}
+
+// Subject-hint post-keying hole patch: let CorridorKey do its own keying, compare its raw alpha with the
+// per-frame selection foreground hint, and for frames with partial-alpha holes generate a confirmed object
+// matte (SAM 3.1 prompted on the hole area + ViTMatte mask-prompt matte) and patch only that area.
+static void patchCkHoleAlphas(const ResolvedJob& rj, const std::string& alphaDir, JobCallbacks& cb, JobResult& res,
+                              const std::function<void(const std::string&)>& report,
+                              const std::function<void(const std::string&)>& log, const CancelFn& cancelled) {
+    (void)cb; (void)res;
+    const JobSpec& spec = rj.spec;
+    if (spec.promptType != "fg_hint") return;
+    CkHoleParams hp;
+    hp.trimapErode = spec.trimapErode;
+    hp.trimapDilate = spec.trimapDilate;
+    hp.vitmattePad = spec.vitmattePad;
+    report("CK hole patch: comparing selection with CorridorKey alpha");
+    std::vector<int> candidates = findCkHoleFrames(rj, alphaDir, hp, cancelled);
+    if (candidates.empty()) {
+        log("CK hole patch: selection vs CorridorKey alpha - no foreground holes detected");
+        return;
+    }
+    {
+        char b[240];
+        std::snprintf(b, sizeof b, "CK hole patch: %d frame(s) have selection/CK alpha holes - generating object mattes", (int)candidates.size());
+        log(b);
+    }
+    if (CkWorker::get().isLoaded()) {
+        log("CK hole patch: unloading idle CorridorKey worker to free VRAM for SAM 3.1 / ViTMatte");
+        CkWorker::get().unload([&](const std::string& s) { log(s); });
+    }
+    ModelSet& ms = modelSet();
+    ms.configure(spec.modelsDir, spec.useCuda, spec.threads);
+    ms.releaseAll();
+    ReadOptions ro;
+    ro.layer = spec.layer;
+    ro.colorspace = spec.inputColorspace;
+    ro.ocioSpace = spec.inputOcioSpace;
+    ro.ocioConfig = spec.ocioConfig;
+    int patchedFrames = 0;
+    long long patchedPx = 0;
+    try {
+        for (int idx : candidates) {
+            throwIfCancelled(cancelled);
+            const int f = rj.seq.frames[(size_t)idx];
+            char hb[64], ab[64];
+            std::snprintf(hb, sizeof hb, "hint.%06d.exr", idx);
+            std::snprintf(ab, sizeof ab, "alpha_%06d.exr", idx);
+            const std::string hpPath = (fs::path(rj.jobDir) / "ck" / "hint" / hb).generic_string();
+            const std::string apPath = (fs::path(alphaDir) / ab).generic_string();
+            ImageF meta = readImageInfo(framePath(rj.seq, f));
+            std::vector<float> hint, alpha;
+            if (!readGrayAlignedToMeta(hpPath, meta, hint) || !readGrayAlignedToMeta(apPath, meta, alpha)) {
+                log("CK hole patch: frame " + std::to_string(f) + " hint/alpha size mismatch - skipped");
+                continue;
+            }
+            report("CK hole patch: frame " + std::to_string(f) + " - generating object matte");
+            ImageF img = readImage(framePath(rj.seq, f), ro);
+            if (img.w != meta.w || img.h != meta.h) {
+                log("CK hole patch: frame " + std::to_string(f) + " plate size mismatch - skipped");
+                continue;
+            }
+            CkPatchResult pr;
+            try {
+                Sam31& sam = ms.sam31(spec.modelsDir, spec.useCuda, spec.threads);
+                VitMatte& vm = ms.vitmatte(false, spec.modelsDir, spec.useCuda, spec.threads);
+                pr = patchCkHoleFrame(img, hint, alpha, sam, vm, hp, cancelled);
+            } catch (const JobCancelled&) {
+                throw;
+            } catch (const std::exception& e) {
+                log("CK hole patch: frame " + std::to_string(f) + " failed - " + e.what());
+                continue;
+            }
+            for (const auto& l : pr.logs) log("CK hole patch: frame " + std::to_string(f) + " - " + l);
+            if (pr.patchedPixels > 0) {
+                writeAtomicGray(apPath, meta.w, meta.h, alpha);
+                ++patchedFrames;
+                patchedPx += pr.patchedPixels;
+                log("CK hole patch: frame " + std::to_string(f) + " patched " + std::to_string(pr.patchedPixels) +
+                    " px in " + std::to_string(pr.holeComponents) + " region(s) (confirmed " +
+                    std::to_string(pr.confirmedComponents) + ", skipped " + std::to_string(pr.skippedComponents) + ")");
+            } else {
+                log("CK hole patch: frame " + std::to_string(f) + " unchanged (holes " + std::to_string(pr.holeComponents) +
+                    ", confirmed " + std::to_string(pr.confirmedComponents) + ", skipped " + std::to_string(pr.skippedComponents) + ")");
+            }
+        }
+        ms.releaseAll();
+    } catch (...) {
+        ms.releaseAll();
+        throw;
+    }
+    log("CK hole patch: done - " + std::to_string(patchedFrames) + " frame(s) patched, " + std::to_string(patchedPx) +
+        " px total (SAM 3.1 confirmed + ViTMatte object matte)");
 }
 
 JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
@@ -1519,7 +1634,8 @@ JobResult runSequenceJob(const ResolvedJob& rj, JobCallbacks& cb) {
                 if (cr.alphaDir.empty()) throw std::runtime_error("CorridorKey finished without an alpha output folder");
                 if (spec.outputMode == "cutout" && cr.cutoutDir.empty()) throw std::runtime_error("CorridorKey finished without a cutout output folder (cutout requested)");
                 doneUnits += N;
-                mergeCkOutputs(rj, cr.alphaDir, cr.cutoutDir, cb, res, [&](const std::string& s) { report(s); }, log);
+                if (fgHint) patchCkHoleAlphas(rj, cr.alphaDir, cb, res, report, log, cancelFn);
+                mergeCkOutputs(rj, cr.alphaDir, cr.cutoutDir, cb, res, [&](const std::string& s) { report(s); });
                 if (!spec.keepIntermediates) {
                     fs::remove_all(ckDir, ec);
                     log("CorridorKey: staging + raw outputs deleted (Keep intermediates off)");

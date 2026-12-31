@@ -12,6 +12,7 @@ add_library(rotoist_core STATIC
     birefnet.cpp
     ocio.cpp
     chroma.cpp
+    ck_patch.cpp
 )
 target_include_directories(rotoist_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${ROTOIST_ORT_ROOT}/include")
 target_compile_definitions(rotoist_core PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)

@@ -8,10 +8,10 @@ auto-planner, ViTMatte/hair/BiRefNet/guided refinement, CorridorKey screen keyin
 keying-range detection.
 
 > **Post-release refinement (main after `v1.3.0`):** the published `v1.3.0` assets use subject-hint
-> `hint_quality = 0.85`. Main now keeps the sharper `0.60` subject-hint keying and repairs large
-> alpha-deficit reflection holes deep inside the foreground hint interior after CorridorKey
-> (`repairHintReflectionHoles`, including embedded low-alpha cores and the connected hint-foreground
-> rim); see `docs/POLISH_REPORT.md` section 7.6.5.
+> `hint_quality = 0.85`. Main now keeps the sharper `0.60` subject-hint keying and adds a CorridorKey
+> hole patch: compare CK alpha with the per-frame selection, confirm partial-alpha holes with SAM 3.1,
+> generate a ViTMatte object matte for the failing region and patch through a feathered gate
+> (`fg_hint_ck_hole_patch=1`); see `docs/POLISH_REPORT.md` section 7.6.6.
 
 ## Highlights
 
