@@ -258,7 +258,7 @@ def main():
     alpha9[20:220, 20:220] = 1.0
     alpha9[60:160, 80:140] = 0.6       # large reflection hole (6000 px) -> repaired to hint
     alpha9[100:120, 100:120] = 0.05    # low-alpha core embedded in the reflection hole -> repaired with it
-    alpha9[20:60, 125:135] = 0.6       # partial bridge to hint boundary; its 2px boundary rim is filled by expansion
+    alpha9[20:60, 125:135] = 0.94      # near-opaque 0.94 bridge to hint boundary; its 2px rim is filled by expansion
     alpha9[40:50, 40:50] = 0.6         # small patch (100 px < min area) -> untouched
     alpha9[150:200, 160:200] = 0.05    # confident background gap inside hint -> untouched
     alpha9[20:22, 60:110] = 0.6        # unconnected partial-alpha rim on hint boundary (outside core) -> untouched
@@ -289,7 +289,7 @@ def main():
     except Exception as exc:
         rp_ok = False
         rp_detail = "repair output read error: %s" % exc
-    check("CH9 C++ subject-hint reflection-hole repair: large alpha-deficit hole deep in foreground (with embedded low-alpha core + connected rim) lifted to hint; small/unconnected/gap/outside untouched",
+    check("CH9 C++ subject-hint reflection-hole repair: large alpha-deficit hole deep in foreground (embedded low-alpha core + near-opaque 0.94 rim) lifted to hint; small/unconnected/gap/outside untouched",
           rr9.returncode == 0 and rp_ok, "rc=%s | %s" % (rr9.returncode, rp_detail))
 
     # ---- auto-tune configuration

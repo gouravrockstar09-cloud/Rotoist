@@ -477,6 +477,10 @@ HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, 
     if (w <= 0 || h <= 0) return out;
     const size_t n = (size_t)w * (size_t)h;
     if (hint.size() != n || alpha.size() != n) return out;
+    // Alpha-deficit threshold: include subtle near-opaque under-trust (e.g. 0.93-0.95 rim pixels) so the
+    // repaired reflection area does not keep a faint semi-transparent outline; >=0.98 is effectively opaque.
+    constexpr float kDeficitAlpha = 0.98f;
+    constexpr float kPartialAlpha = 0.35f;
     const int r = std::max(2, (int)std::lround(0.002 * (double)std::max(w, h)));
     // Horizontal erosion of the foreground hint (hint > 0.5) with clipped window (image border treated as
     // foreground, matching the offline validation with OpenCV erode default border).
@@ -491,9 +495,9 @@ HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, 
             if (pref[(size_t)x1 + 1] - pref[(size_t)x0] == x1 - x0 + 1) hcore[row + (size_t)x] = 1;
         }
     }
-    // Vertical erosion + alpha-deficit candidates (alpha < 0.92). Low-alpha holes embedded in a partial-alpha
-    // reflection region are included; component acceptance below rejects components that are mostly confident
-    // background (alpha < 0.35), so real screen gaps stay background.
+    // Vertical erosion + alpha-deficit candidates (alpha < kDeficitAlpha). Low-alpha holes embedded in a partial-alpha
+    // reflection region and near-opaque under-trusted rim pixels are included; component acceptance below rejects
+    // components that are mostly confident background (alpha < 0.35), so real screen gaps stay background.
     std::vector<uint8_t> cand(n, 0);
     std::vector<int> vpref((size_t)h + 1, 0);
     for (int x = 0; x < w; ++x) {
@@ -503,13 +507,13 @@ HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, 
             const int y0 = std::max(0, y - r), y1 = std::min(h - 1, y + r);
             if (vpref[(size_t)y1 + 1] - vpref[(size_t)y0] != y1 - y0 + 1) continue;
             const size_t i = (size_t)y * (size_t)w + (size_t)x;
-            if (alpha[i] < 0.92f) cand[i] = 1;
+            if (alpha[i] < kDeficitAlpha) cand[i] = 1;
         }
     }
     // Connected components (4-neighbour); keep large alpha-deficit reflection holes only. A component qualifies
-    // when at least half of its pixels are partial-alpha (0.35 <= alpha < 0.92): a reflection hole with embedded
-    // low-alpha core is repaired as one region, while a mostly confident-background gap (e.g. real screen gap
-    // inside the hint) is left untouched.
+    // when at least half of its pixels are partial-or-low alpha (0.35 <= alpha < kDeficitAlpha): a reflection hole
+    // with embedded low-alpha core is repaired as one region, while a mostly confident-background gap (e.g. real
+    // screen gap inside the hint) is left untouched.
     const int minArea = std::max(1, (int)std::lround(0.0015 * (double)n));
     std::vector<uint8_t> vis(n, 0);
     std::vector<uint8_t> fillMask(n, 0);
@@ -533,7 +537,7 @@ HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, 
         }
         if ((int)comp.size() < minArea) continue;
         int partial = 0;
-        for (size_t p : comp) if (alpha[p] >= 0.35f) ++partial;
+        for (size_t p : comp) if (alpha[p] >= kPartialAlpha) ++partial;
         if (partial * 2 < (int)comp.size()) continue;   // mostly confident background -> real screen gap
         ++acceptedComponents;
         for (size_t p : comp) {
@@ -552,7 +556,7 @@ HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, 
             for (size_t p : frontier) {
                 const int x = (int)(p % (size_t)w), y = (int)(p / (size_t)w);
                 auto tryAdd = [&](size_t q) {
-                    if (!fillMask[q] && hint[q] > 0.5f && alpha[q] < 0.92f) {
+                    if (!fillMask[q] && hint[q] > 0.5f && alpha[q] < kDeficitAlpha) {
                         fillMask[q] = 1;
                         next.push_back(q);
                     }

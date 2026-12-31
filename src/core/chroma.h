@@ -53,13 +53,14 @@ struct HintRepairInfo {
 };
 
 // Subject-hint reflection-hole repair (post CorridorKey alpha, subject-hint keying only).
-// Finds large alpha-deficit components inside the eroded foreground hint interior (pixels deep inside hint
-// foreground = 1, where CorridorKey output is partially transparent, e.g. a blue-tinted door reflection) and
-// lifts alpha toward the hint. A component qualifies when at least half its pixels are partial-alpha
-// (0.35 <= alpha < 0.92), so low-alpha holes embedded in a reflection region are repaired with it while a
-// mostly confident-background gap (real screen gap) stays background; thin foreground edges are left untouched.
-// Accepted holes then expand geodesically (up to 2*erosion radius) through remaining alpha-deficit pixels inside
-// the hint foreground to cover the under-trusted rim and avoid a semi-transparent outline around the reflection.
+// Finds large alpha-deficit components (alpha < 0.98) inside the eroded foreground hint interior (pixels deep
+// inside hint foreground = 1, where CorridorKey output is partially transparent, e.g. a blue-tinted door
+// reflection) and lifts alpha toward the hint. A component qualifies when at least half its pixels are
+// partial-or-low alpha (0.35 <= alpha < 0.98), so low-alpha holes and subtle 0.93-0.95 rim pixels embedded in a
+// reflection region are repaired with it while a mostly confident-background gap (real screen gap) stays
+// background; thin foreground edges are left untouched. Accepted holes then expand geodesically (up to
+// 2*erosion radius) through remaining alpha-deficit pixels inside the hint foreground to cover the under-trusted
+// rim and avoid a semi-transparent outline around the reflection.
 // Thresholds scale with image size (erosion radius = 0.002 * max(w,h), min component area = 0.15% of frame).
 HintRepairInfo repairHintReflectionHoles(const std::vector<float>& hint, int w, int h, std::vector<float>& alpha);
 

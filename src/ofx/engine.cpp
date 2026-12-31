@@ -363,8 +363,8 @@ static std::string computeJobHash(const JobSpec& spec, const Sequence& seq, int 
         if (!spec.maskFile.empty()) addFileIdentity(h, "maskfile", spec.maskFile);
     }
     h.update("ref=" + std::to_string(refFrame) + "|track=" + (spec.track ? "1" : "0") + "\n");
-    // subject-hint post-keying reflection-hole repair v3 (invalidate pre-repair subject-hint alpha caches)
-    if (spec.promptType == "fg_hint") h.update("fg_hint_reflection_repair=3\n");
+    // subject-hint post-keying reflection-hole repair v4 (invalidate pre-repair subject-hint alpha caches)
+    if (spec.promptType == "fg_hint") h.update("fg_hint_reflection_repair=4\n");
     h.update("refiner=" + spec.refiner + "|" + spec.vitmatteModel + "|" + f2s(spec.trimapErode) + "|" + f2s(spec.trimapDilate) + "|" +
              f2s(spec.vitmattePad) + "|hair=" + (spec.hairPass ? "1" : "0") + "|guide=" + (spec.guide ? "1" : "0") + "\n");
     h.update("post=" + f2s(spec.feather) + "|" + f2s(spec.growShrinkPx) + "|" + f2s(spec.black) + "|" + f2s(spec.white) + "|" + f2s(spec.gamma) + "|" +
