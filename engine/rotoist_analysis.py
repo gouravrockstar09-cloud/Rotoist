@@ -1161,7 +1161,7 @@ class Analysis:
             rec.update(extra)
         return rec
 
-    def foreground_hint(self, grid=5, max_n=12):
+    def foreground_hint(self, grid=6, max_n=16):
         """Build the seed-frame preview of the rough foreground hint + reflection-protection mask.
 
         Uses SAM proposals to verify which screen-coloured components are reflections on foreground objects; the engine
@@ -1190,8 +1190,13 @@ class Analysis:
         rec.update({"ok": True, "mask_file": abs_path.replace("\\", "/"), "mask_rel": rel})
         return rec
 
-    def foreground_edit(self, base_mask_file=None, point=None, box=None, points=None, mode="add", tag="foreground_edit"):
-        """Add/remove a foreground object region on an existing rough foreground hint (manual correction)."""
+    def foreground_edit(self, base_mask_file=None, point=None, box=None, points=None, mode="add", tag="foreground_edit",
+                        protect_mask_file=None):
+        """Add/remove a foreground object region on an existing rough foreground hint (manual correction).
+
+        Added foreground pixels are unioned into the tracked reflection-protection mask (protect_mask_file) so manual
+        foreground additions protect those regions across the shot in the bake; removals edit the seed preview only.
+        """
         if self.feats is None:
             raise RuntimeError("analysis helper has no image loaded (call init first)")
         t0 = time.time()
@@ -1255,9 +1260,32 @@ class Analysis:
         abs_path = os.path.join(self.out_dir, rel)
         self._save_mask(out, abs_path)
         self.foreground_mask = out
-        meta = {"foreground_frac": float(out.mean()), "screen_frac": float(1.0 - out.mean())}
+        # Manual Add: union newly added foreground pixels into the tracked reflection-protection mask.
+        added = (out & ~base) if mode != "remove" else np.zeros_like(out)
+        old_prot = np.zeros((self.h, self.w), dtype=bool)
+        if protect_mask_file and os.path.isfile(str(protect_mask_file)):
+            try:
+                pim = Image.open(str(protect_mask_file)).convert("L")
+                if pim.size != (self.w, self.h):
+                    pim = pim.resize((self.w, self.h), Image.NEAREST)
+                old_prot = np.asarray(pim) > 127
+            except Exception:
+                old_prot = np.zeros((self.h, self.w), dtype=bool)
+        prot = old_prot | added
+        protect_file = ""
+        protect_rel = ""
+        if bool(prot.any()):
+            protect_rel = "foreground_protect.png"
+            pf = os.path.join(self.out_dir, protect_rel)
+            self._save_mask(prot, pf)
+            protect_file = pf.replace("\\", "/")
+        meta = {"foreground_frac": float(out.mean()), "screen_frac": float(1.0 - out.mean()),
+                "protect_mask_frac": float(prot.mean()), "protect_added_frac": float(added.mean())}
         rec = self._foreground_record(out, abs_path, rel, meta, source="foreground_manual",
-                                      extra={"edited": True, "edit_mode": mode, "protection_version": 2})
+                                      extra={"edited": True, "edit_mode": mode, "protection_version": 2,
+                                             "protect_mask_file": protect_file, "protect_mask_rel": protect_rel,
+                                             "add_mask_frac": round(float(added.mean()), 5),
+                                             "protect_mask_frac": round(float(prot.mean()), 5)})
         rec.update({"ok": True, "alternatives": [], "mask_file": abs_path.replace("\\", "/"), "mask_rel": rel,
                     "elapsed_ms": round((time.time() - t0) * 1000.0, 1)})
         return rec
@@ -1355,11 +1383,12 @@ def serve():
             elif cmd == "propose":
                 resp = st.propose(req.get("grid", 5), req.get("max", 10))
             elif cmd == "foreground_hint":
-                resp = st.foreground_hint(req.get("grid", 5), req.get("max", 12))
+                resp = st.foreground_hint(req.get("grid", 6), req.get("max", 16))
             elif cmd == "foreground_edit":
                 resp = st.foreground_edit(base_mask_file=req.get("base_mask_file"), point=req.get("point"),
                                           box=req.get("box"), points=req.get("points"),
-                                          mode=req.get("mode", "add"), tag=req.get("tag", "foreground_edit"))
+                                          mode=req.get("mode", "add"), tag=req.get("tag", "foreground_edit"),
+                                          protect_mask_file=req.get("protect_mask_file"))
             elif cmd == "segment":
                 resp = st.segment(point=req.get("point"), box=req.get("box"), points=req.get("points"), tag=req.get("tag", "seg"))
             elif cmd == "classify":

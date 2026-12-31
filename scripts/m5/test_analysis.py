@@ -184,6 +184,25 @@ def main():
               and os.path.isfile(r.get("mask_file", "")) and fg_rem < fg_base - 0.02
               and r2.get("ok") and fg_add > fg_rem + 0.02 and abs(fg_add - fg_base) < 0.08,
               "base %.3f -> remove %.3f -> add %.3f" % (fg_base, fg_rem, fg_add))
+        # manual Add must union added foreground pixels into the tracked reflection-protection mask for the bake
+        old_prot = OUT / "old_protect.png"
+        pim = Image.new("L", (640, 360), 0)
+        ImageDraw.Draw(pim).rectangle((560, 10, 620, 50), fill=255)
+        pim.save(str(old_prot))
+        empty_base = OUT / "empty_base.png"
+        Image.new("L", (640, 360), 0).save(str(empty_base))
+        r3 = h.call({"cmd": "foreground_edit", "base_mask_file": str(empty_base), "box": [0.10, 0.15, 0.25, 0.30],
+                     "mode": "add", "tag": "fg_prot", "protect_mask_file": str(old_prot)})
+        pf3 = r3.get("protect_mask_file", "")
+        parr = np.asarray(Image.open(pf3).convert("L")) if os.path.isfile(pf3) else None
+        check("A4f foreground_edit unions manually added foreground pixels into the tracked protection mask",
+              r3.get("ok") and r3.get("protect_mask_rel") == "foreground_protect.png" and os.path.isfile(pf3)
+              and int(r3.get("protection_version", 0)) >= 2 and parr is not None
+              and bool(parr[30, 590] > 127) and bool(parr[int(0.22 * 360), int(0.17 * 640)] > 127)
+              and float(r3.get("add_mask_frac", 0.0)) > 0.001 and float((parr > 127).mean()) > 0.012,
+              "ok=%s protect=%s add_frac=%s protect_frac=%.4f" % (
+                  r3.get("ok"), r3.get("protect_mask_rel"), r3.get("add_mask_frac"),
+                  float((parr > 127).mean()) if parr is not None else -1))
 
         # ---------------- bus: real-ish image, proposals + click + classifier ----------------
         o = OUT / "bus"; o.mkdir()

@@ -320,3 +320,23 @@ The first real rebake after 7.6 (`subject_hint_best` job `464f33f9e011357a`, 12:
 - Helper on real f32: `reflection_fixed_frac 0.01839`, protect mask 4.19% (bbox x 0.306-0.395, y 0-0.623); protects `compC` **100%**, `compA` **0%**, `compB` **0%**.
 - Rotoist end-to-end f32 seed (frames 30-34, ref 32): helper saved protect mask; SAM tracked f32 4.19%, f31 8.73%, f30 13.19%, absent f33/f34 (fallback chroma; no false screen protection); f32 hint screen components only `compA`/`compB` (`compC` foreground); CorridorKey f32 `compC` alpha **0.676 -> 0.995**, `compA` 0.268 (was 0.266), `compB` 0.560 (was 0.556); 4.5% of pixels increased >0.1, **none decreased**.
 - Rotoist ref16 seed tracked to f32 (frames 16-34): SAM track present through f32 (f32 tracked mask 4.56%); hint vs chroma diff protects `compC` at f31 (0.24%) and f32 (1.28%), original `comp2` at f16-f18; **largest backdrop overlap 0.0000 on every frame**, no protection added at f19-f30 or f33-f34. Output f32 `compC` alpha **0.995** (was 0.676), `compA` 0.268, `compB` 0.560; 4.48% pixels increased >0.1, none decreased.
+
+### 7.6.3 Real f17 rebake: sparse proposals missed the reflection + manual foreground edits were not used
+
+Second real rebake after 7.6.2 (`subject_hint_best` job `32cca6eb2bed8dfe`, 14:28, ref 17) again ran with **`prompt.mask_file = ""`** and `reflection protection none 0.00%` on all frames; `analysis/auto/` had `foreground_hint.png` + 7 `foreground_add_*.png` edits but **no `foreground_protect.png`**, so subject hint again equalled chroma-base foreground and f32 stayed a grey hole.
+
+**Cause A - automatic proposals missed the door reflection at f17:** at f17 the helper preview has main backdrop 13.95%, left door reflection strip **2.01%** (x 0.203-0.297, y 0-0.398) and bottom real screen gap 1.55%. `auto_subject_hint` used SAM proposals `grid=5, max=12` (8 proposals); **none overlapped the reflection strip (0%)**. With `grid=6, max=16` (12 proposals) `cand_09` (area 9.9%, bbox x 0.168-0.308, full height) covers the reflection strip **99%**; helper protects the strip **99.7%**, bottom gap **0%**, main backdrop **0%**.
+
+**Cause B - manual `foreground_add` clicks never reached the bake:** the 7 clicks at 14:27 added +2.45% foreground (the entire left reflection strip 388,207 px plus a thin blue-spill fringe around the beanie/shoulders and bottom prop ~84k px). `foreground_edit` only rewrote the seed preview mask; it did not update the protect mask, so the bake ignored the artist's foreground selection.
+
+| Area | Change |
+|---|---|
+| Auto proposal density | `SelectionSession._foreground_hint_here` / `auto_subject_hint` / `analyze_hint_frame` and helper `foreground_hint` defaults now use `grid=6, max=16`. |
+| Manual foreground edit -> protection | `foreground_edit` accepts `protect_mask_file`, unions `added = edited & ~base` into the existing protect mask and saves/returns `foreground_protect.png` (`add_mask_frac`, `protect_mask_frac`); selector passes the current protect path and preserves returned fields. Add clicks now protect those regions across the shot via the engine's SAM tracking; Remove still edits the preview only. UI label updated. |
+| Regression tests | `test_analysis.py` **19/19** - A4f manual edit unions added pixels with old protect mask; `test_selector_backend.py` **25/25** - B20 asserts the helper request carries `protect_mask_file` and protect fields survive save. |
+
+**f17 validation (temp caches, real plates read-only):**
+- Helper on real f17 with `grid=6, max=16` (32.6 s): `reflection_fixed_frac 0.02009`, protect mask 9.91% (bbox x 0.167-0.308, full height); reflection strip foreground 1.0/protect 0.997; bottom gap protect 0; main backdrop protect 0.
+- Rotoist end-to-end ref17 (frames 17-32): helper saved protect mask; SAM tracked strongly through f32 (scores 8.28 at f18 -> 4.85 at f32, present all frames; mask 9.92% at f17, peaks 22.87% at f23 over foreground door, 4.74% at f32). Hint vs chroma diff protects only `comp2` at f17-18 and `compC` at f31-32; **largest backdrop overlap 0.0000 on every frame**; no false screen protection at f19-f30. Output f32 `compC` alpha **0.676 -> 0.998**, `compA` 0.264 (was 0.266), `compB` 0.559 (was 0.556); 4.51% pixels increased >0.1, none decreased.
+- Real f17 manual-add probe on the artist's click point `[0.5713, 0.2211]`: `foreground_edit` added 0.30% foreground into the protect mask (9.91% -> 10.21%, old protect mask fully preserved).
+- Tests re-run: `test_analysis.py` 19/19, `test_selector_backend.py` 25/25, `test_progress.py` 33/33, `test_plan.py` 22/22, `test_combine.py` 4/4, polish subset 15/15.

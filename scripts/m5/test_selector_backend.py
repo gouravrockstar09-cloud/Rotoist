@@ -282,8 +282,11 @@ def main():
                           "protected_components": 1, "frame": 7, "confirmed": False}
         s7.hint_warnings = []
 
+        seen_req = {}
+
         class _FakeHintClient:
             def call(self, req, timeout=None):
+                seen_req.update(req or {})
                 return {"ok": True, "label": "foreground", "category": "foreground", "detected_label": "foreground",
                         "confidence": 1.0, "metrics": {"area_frac": 0.84, "screen_frac": 0.16},
                         "mask_file": str(PLATE).replace("\\", "/"), "edited": True, "protection_version": 2}
@@ -294,16 +297,17 @@ def main():
         sel7 = s7.build_selection(save_masks=True)
         ho7 = sel7.get("hint_object") or {}
         p7 = hr3 / "analysis" / "selection" / "hint_subject_protect.png"
-        check("B20 manual foreground_add/refine edit preserves the reflection protection mask on save (protect_rel/protection_version)",
-              rec7 is not None and rec7.get("source") == "foreground_manual" and rec7.get("protection_version") == 2
+        check("B20 manual foreground_add/refine passes+preserves the reflection protection mask on save (protect_rel/protection_version)",
+              seen_req.get("protect_mask_file") == str(PLATE1).replace("\\", "/")
+              and rec7 is not None and rec7.get("source") == "foreground_manual" and rec7.get("protection_version") == 2
               and rec7.get("protect_mask_file") == str(PLATE1).replace("\\", "/")
               and rec7.get("protect_mask_rel") == "foreground_protect.png"
               and (s7.hint_object or {}).get("protect_mask_file") == str(PLATE1).replace("\\", "/")
               and ho7.get("protection_version") == 2 and ho7.get("protect_rel") == "analysis/selection/hint_subject_protect.png"
               and p7.is_file(),
-              "rec_protect=%s saved_protect=%s version=%s file=%s" % (
-                  rec7.get("protect_mask_file") if rec7 else None, ho7.get("protect_rel"),
-                  ho7.get("protection_version"), p7.is_file()))
+              "req_protect=%s rec_protect=%s saved_protect=%s version=%s file=%s" % (
+                  seen_req.get("protect_mask_file"), rec7.get("protect_mask_file") if rec7 else None,
+                  ho7.get("protect_rel"), ho7.get("protection_version"), p7.is_file()))
     finally:
         s7.close()
     fails = [c for c in checks if not c[1]]

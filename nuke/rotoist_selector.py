@@ -607,7 +607,7 @@ class SelectionSession:
         rec["warnings"] = list(self.hint_warnings)
         return rec
 
-    def analyze_hint_frame(self, frame, render_callback=None, grid=5, max_n=12):
+    def analyze_hint_frame(self, frame, render_callback=None, grid=6, max_n=16):
         """Build the rough full-foreground hint on a candidate keyed frame without changing selection.reference_frame."""
         frame = int(frame)
         cb = render_callback or self.render_hint_reference or self.render_reference
@@ -648,7 +648,8 @@ class SelectionSession:
         # drop the object-verified reflection protection mask saved by auto/analyze hint.
         old = dict(self.hint_object or {})
         self._ensure_hint_helper()
-        req = {"cmd": "foreground_edit", "base_mask_file": str(base_mask_file or ""), "mode": mode, "tag": tag}
+        req = {"cmd": "foreground_edit", "base_mask_file": str(base_mask_file or ""), "mode": mode, "tag": tag,
+               "protect_mask_file": str(old.get("protect_mask_file") or "")}
         if point is not None:
             req["point"] = [float(point[0]), float(point[1])]
         if box is not None:
@@ -877,7 +878,7 @@ class SelectionSession:
             best = candidates[0]
         return best
 
-    def _foreground_hint_here(self, grid=5, max_n=12):
+    def _foreground_hint_here(self, grid=6, max_n=16):
         resp = self.client.call({"cmd": "foreground_hint", "grid": int(grid), "max": int(max_n)}, timeout=300.0)
         if not resp or not resp.get("ok"):
             raise RuntimeError(str((resp or {}).get("error") or "foreground hint failed"))
@@ -890,7 +891,7 @@ class SelectionSession:
         self.hint_frame = int(self.ref_frame)
         self.hint_preview_path = ""
         self.candidates = []
-        resp = self._foreground_hint_here(5, 12)
+        resp = self._foreground_hint_here(6, 16)
         rec = self._set_hint_cand(resp, self.ref_frame, source=str(resp.get("source") or "foreground_hint"))
         if rec:
             self.hint_mode = "subject"
@@ -1439,7 +1440,7 @@ def open_dialog(session, quality_label="Standard", on_save=None, on_render_refer
             self.lbl_hint_warn.setStyleSheet("color:#ffb86b; padding:2px 0;")
             self.lbl_hint_warn.setVisible(False)
             hfl.addWidget(self.lbl_hint_warn)
-            self.lbl_hint_edit = QtWidgets.QLabel("Per-frame foreground hint preview: white = foreground to keep (character, door, props, reflections); black = blue/green screen to remove. Pick another suggested frame / Analyze frame to preview it; the bake computes this rough foreground hint per frame (no object tracking).")
+            self.lbl_hint_edit = QtWidgets.QLabel("Per-frame foreground hint preview: white = foreground to keep (character, door, props, reflections); black = blue/green screen to remove. Click/Box/Shift Add on the reflection or foreground region -> added pixels become tracked protection for the bake. Pick another suggested frame / Analyze frame to preview it.")
             self.lbl_hint_edit.setWordWrap(True)
             self.lbl_hint_edit.setStyleSheet("color:#9fb3c8;")
             hfl.addWidget(self.lbl_hint_edit)
