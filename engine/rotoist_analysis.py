@@ -726,7 +726,6 @@ def _foreground_hint_mask(rgb_u8, sam_masks=None):
     # foreground objects from SAM proposals: any proposal that is not mostly screen colour (screen-region proposals
     # such as cand_02 in the real shot are 95-100% screen and excluded here).
     largest_idx = max(range(len(comps)), key=lambda i: int(comps[i]["area"]))
-    largest_area = int(comps[largest_idx]["area"])
     fg_obj_prev = np.zeros((hh, ww), dtype=bool)
     fg_props = []
     used_sam = 0
@@ -744,9 +743,10 @@ def _foreground_hint_mask(rgb_u8, sam_masks=None):
             fg_obj_prev |= mp
             fg_props.append((mp, float(area_p) / float(ww * hh)))
             used_sam += 1
-    # Never protect the largest screen component (main backdrop). Smaller screen-coloured components are protected
-    # only when a foreground-object SAM proposal actually overlaps them (e.g. a reflection on a door); real screen
-    # seen through gaps (no foreground-object evidence) stays background.
+    # Never protect the largest screen component (main backdrop). Any smaller screen-coloured component (even one
+    # larger than half the main backdrop, e.g. the door reflection on a close shot) is protected only when a
+    # foreground-object SAM proposal actually overlaps it (e.g. a reflection on a door); real screen seen through
+    # gaps (no foreground-object evidence) stays background.
     protected_prev = np.zeros((hh, ww), dtype=bool)
     protect_obj_prev = np.zeros((hh, ww), dtype=bool)
     protected_comps = 0
@@ -754,8 +754,6 @@ def _foreground_hint_mask(rgb_u8, sam_masks=None):
     if used_sam and fg_obj_prev.any():
         for idx in range(len(comps)):
             if idx == largest_idx or not keep_chroma[idx]:
-                continue
-            if int(comps[idx]["area"]) > 0.5 * largest_area:
                 continue
             cm = (lab == idx) & chroma_screen_prev
             area_c = int(cm.sum())

@@ -266,6 +266,46 @@ def main():
           not wf_ok and any("almost nothing" in w.lower() for w in wf_small)
           and any("whole frame" in w.lower() or "no blue/green screen" in w.lower() for w in wf_full),
           "ok=%s small=%s full=%s" % (wf_ok, wf_small, wf_full))
+    # B20: a manual foreground edit on the seed preview must preserve the object-verified reflection protection mask
+    # (real regression: foreground_add dropped protect_rel -> subject hint baked identical to chroma hint)
+    hr3 = OUT / "hint_edit_protect"
+    s7 = make_session(hr3, PLATE, first=0, last=9, ref_frame=5)
+    try:
+        s7.set_green_screen(True)
+        s7.set_hint_mode("subject")
+        s7.hint_frame = 7
+        s7.hint_object = {"label": "foreground", "category": "foreground", "detected_label": "foreground", "confidence": 1.0,
+                          "metrics": {"area_frac": 0.83, "screen_frac": 0.17, "foreground_frac": 0.83, "reflection_fixed_frac": 0.02},
+                          "mask_file": str(PLATE).replace("\\", "/"), "mask_rel": "analysis/selection/hint_subject.png",
+                          "source": "foreground_hint", "protection_version": 2,
+                          "protect_mask_file": str(PLATE1).replace("\\", "/"), "protect_mask_rel": "foreground_protect.png",
+                          "protected_components": 1, "frame": 7, "confirmed": False}
+        s7.hint_warnings = []
+
+        class _FakeHintClient:
+            def call(self, req, timeout=None):
+                return {"ok": True, "label": "foreground", "category": "foreground", "detected_label": "foreground",
+                        "confidence": 1.0, "metrics": {"area_frac": 0.84, "screen_frac": 0.16},
+                        "mask_file": str(PLATE).replace("\\", "/"), "edited": True, "protection_version": 2}
+
+        s7._ensure_hint_helper = lambda: None
+        s7.client = _FakeHintClient()
+        rec7 = s7._foreground_edit(str(PLATE), mode="add", point=(0.5, 0.5))
+        sel7 = s7.build_selection(save_masks=True)
+        ho7 = sel7.get("hint_object") or {}
+        p7 = hr3 / "analysis" / "selection" / "hint_subject_protect.png"
+        check("B20 manual foreground_add/refine edit preserves the reflection protection mask on save (protect_rel/protection_version)",
+              rec7 is not None and rec7.get("source") == "foreground_manual" and rec7.get("protection_version") == 2
+              and rec7.get("protect_mask_file") == str(PLATE1).replace("\\", "/")
+              and rec7.get("protect_mask_rel") == "foreground_protect.png"
+              and (s7.hint_object or {}).get("protect_mask_file") == str(PLATE1).replace("\\", "/")
+              and ho7.get("protection_version") == 2 and ho7.get("protect_rel") == "analysis/selection/hint_subject_protect.png"
+              and p7.is_file(),
+              "rec_protect=%s saved_protect=%s version=%s file=%s" % (
+                  rec7.get("protect_mask_file") if rec7 else None, ho7.get("protect_rel"),
+                  ho7.get("protection_version"), p7.is_file()))
+    finally:
+        s7.close()
     fails = [c for c in checks if not c[1]]
     RES.write_text(("PASS" if not fails else "FAIL") + "\n" + "\n".join(
         ("PASS " if ok else "FAIL ") + n + " - " + d for n, ok, d in checks) + "\n", encoding="utf-8")

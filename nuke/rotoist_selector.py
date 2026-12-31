@@ -644,6 +644,9 @@ class SelectionSession:
         self._helper_frame = int(self.hint_frame)
 
     def _foreground_edit(self, base_mask_file, mode="add", point=None, box=None, tag="foreground_edit"):
+        # Snapshot protection fields BEFORE _set_hint_cand replaces self.hint_object: manual preview edits must not
+        # drop the object-verified reflection protection mask saved by auto/analyze hint.
+        old = dict(self.hint_object or {})
         self._ensure_hint_helper()
         req = {"cmd": "foreground_edit", "base_mask_file": str(base_mask_file or ""), "mode": mode, "tag": tag}
         if point is not None:
@@ -655,7 +658,6 @@ class SelectionSession:
             raise RuntimeError(str((resp or {}).get("error") or "foreground hint edit failed"))
         rec = self._set_hint_cand(resp, self.hint_frame, source="foreground_manual")
         if rec:
-            old = self.hint_object or {}
             for k in ("protect_mask_file", "protect_mask_rel", "protected_components"):
                 if not rec.get(k) and old.get(k):
                     rec[k] = old.get(k)

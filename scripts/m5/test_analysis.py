@@ -156,6 +156,24 @@ def main():
               "base_ok=%s refl_fg=%s backdrop_bg=%s gap_bg=%s area=%.3f refl_fixed=%.4f protect=%.3f" % (
                   base_ok, refl_fg, backdrop_bg, gap_bg, float(fg3.mean()),
                   float(meta3.get("reflection_fixed_frac", 0.0)), float(protect3.mean())))
+        # f32-like close shot: reflection component is 60% of the largest (main) backdrop area -> must still be
+        # protected when a foreground-object proposal covers it; main backdrop covered by a mixed proposal stays screen.
+        f32_rgb = np.zeros((360, 640, 3), np.uint8)
+        f32_rgb[:, :] = (120, 82, 50)                              # foreground wall/door
+        f32_rgb[0:200, 400:640] = (25, 90, 220)                    # main blue backdrop (largest, 0.208)
+        f32_rgb[60:300, 0:120] = (25, 90, 220)                     # reflection on door (0.125 = 60% of largest)
+        f32_door = np.zeros((360, 640), dtype=bool)
+        f32_door[:, :301] = True
+        f32_scr = np.zeros((360, 640), dtype=bool)
+        f32_scr[:, 400:640] = True                                 # mixed proposal covering backdrop+wall
+        fg4, prot4, meta4 = RA._foreground_hint_mask(f32_rgb, [f32_door, f32_scr])
+        check("A4e foreground_hint protects a reflection larger than half the main backdrop (f32-like close shot), main stays screen",
+              bool(fg4[180, 60]) and bool(not fg4[100, 500]) and int(meta4.get("protected_components", 0)) == 1
+              and 0.10 < float(meta4.get("reflection_fixed_frac", 0.0)) < 0.15 and bool(prot4.any())
+              and 0.75 < float(fg4.mean()) < 0.83,
+              "refl_fg=%s main_bg=%s comps=%s area=%.3f refl_fixed=%.4f protect=%.3f" % (
+                  bool(fg4[180, 60]), bool(not fg4[100, 500]), meta4.get("protected_components"),
+                  float(fg4.mean()), float(meta4.get("reflection_fixed_frac", 0.0)), float(prot4.mean())))
         fg_base = float(fm2.get("area_frac", 0.0))
         r = h.call({"cmd": "foreground_edit", "base_mask_file": r.get("mask_file"), "box": [0.49, 0.2, 0.82, 0.96], "mode": "remove", "tag": "fg_test"})
         fg_rem = float((r.get("metrics") or {}).get("area_frac", fg_base))
