@@ -340,3 +340,18 @@ Second real rebake after 7.6.2 (`subject_hint_best` job `32cca6eb2bed8dfe`, 14:2
 - Rotoist end-to-end ref17 (frames 17-32): helper saved protect mask; SAM tracked strongly through f32 (scores 8.28 at f18 -> 4.85 at f32, present all frames; mask 9.92% at f17, peaks 22.87% at f23 over foreground door, 4.74% at f32). Hint vs chroma diff protects only `comp2` at f17-18 and `compC` at f31-32; **largest backdrop overlap 0.0000 on every frame**; no false screen protection at f19-f30. Output f32 `compC` alpha **0.676 -> 0.998**, `compA` 0.264 (was 0.266), `compB` 0.559 (was 0.556); 4.51% pixels increased >0.1, none decreased.
 - Real f17 manual-add probe on the artist's click point `[0.5713, 0.2211]`: `foreground_edit` added 0.30% foreground into the protect mask (9.91% -> 10.21%, old protect mask fully preserved).
 - Tests re-run: `test_analysis.py` 19/19, `test_selector_backend.py` 25/25, `test_progress.py` 33/33, `test_plan.py` 22/22, `test_combine.py` 4/4, polish subset 15/15.
+
+### 7.6.4 Real f33 follow-up: reflection strip already foreground in hint -> raise subject hint trust to 0.85
+
+New real bake `7ffcc3faaf0f9970` (16:08, ref 17) finally carried `mask_file = analysis/selection/hint_subject_protect.png` (manual selection propagated) and SAM tracked the protect mask well through f32 (scores 2.73 f30, 2.40 f31, 1.32 f32), but **absent at f33/f34** (scores -0.81 / -1.96), so f33 used chroma-base hint. However the visible f33 grey band on the left door/jamb column (`x ~0.35-0.40`, `y 0-0.45`) was **already hint=1.0 (foreground)** in both chroma and subject hints - the f33 chroma detector only classifies the bright blue right-of-head strip (2.86%) and the real gap between jamb and face (1.76%) as screen. The semi-transparent band (alpha ~0.6-0.92, box mean 0.767) was CorridorKey under-trusting the explicit foreground hint at `hint_quality = 0.60` because the strip is strongly blue-tinted; protection cannot lift a hint above 1.0.
+
+| Area | Change |
+|---|---|
+| Subject hint trust | `rotoist_plan.py` subject branch `hint_quality` **0.60 -> 0.85** (chroma hint stays 0.60; no-hint and object-matte unchanged). |
+| Tests | `nuke_polish_tests.py` CK9a/b, `nuke_gui_chroma_frame_test.py` CF19, `test_selector_backend.py` B17 updated to expect 0.85. |
+
+**f33 validation (temp single-frame CorridorKey probes, real staged plate/hint from job `7ffcc3faaf0f9970`):**
+- f33 left reflection column (`x 0.35-0.405`, `y 0-0.45`): alpha **0.767 at hq 0.60 -> 0.941 at 0.80 -> 0.952 at 0.85/0.95**; row profile at y 0.2 becomes solid 1.0 across `x 0.33-0.39` (hq 0.60 had 0.59-0.82).
+- f33 background gets cleaner at 0.85: right screen `compA` 0.252 -> **0.223**, gap `compB` 0.532 -> **0.522**; character 0.999 unchanged; global 0.950 -> 0.954.
+- No regressions at hq 0.85 on other key frames: f16 reflection comp2 **0.999** (same), f17 comp2 **0.999** (same), f32 reflection compC **0.989 -> 0.999**, f32 background compA 0.267 -> 0.236, compB 0.557 -> 0.537, character 0.999.
+- Tests after change: `test_plan.py` 22/22, `test_selector_backend.py` 25/25, polish subset 15/15.

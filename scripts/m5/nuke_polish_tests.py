@@ -760,12 +760,12 @@ def test_keying_hints_and_range():
     plr = ((pjr.get("objects") or [{}])[0].get("pipeline") or {})
     g["quality"].setValue("Standard")
     rotoist_simple.knob_changed(g, g.knob("quality"))
-    check("CK9a subject hint plans as pure CorridorKey keying (per-frame foreground hint + CorridorKey hint_quality 0.60, carry_hint off, no ViTMatte object matte) for Standard and Rough (Combined only)",
+    check("CK9a subject hint plans as pure CorridorKey keying (per-frame foreground hint + CorridorKey hint_quality 0.85, carry_hint off, no ViTMatte object matte) for Standard and Rough (Combined only)",
           (sel.get("green_screen") or {}).get("hint") == "subject" and pl.get("hint") == "subject" and pl.get("prompt") == "fg_hint"
-          and pl.get("refiner") == "corridorkey" and abs(float(pl.get("hint_quality", 0.0)) - 0.60) < 1e-6
+          and pl.get("refiner") == "corridorkey" and abs(float(pl.get("hint_quality", 0.0)) - 0.85) < 1e-6
           and pl.get("carry_hint") is False and not pl.get("hair") and not pl.get("guide")
           and o.get("pipeline_label") == "CorridorKey (auto subject hint)"
-          and plr.get("refiner") == "corridorkey" and plr.get("prompt") == "fg_hint" and abs(float(plr.get("hint_quality", 0.0)) - 0.60) < 1e-6
+          and plr.get("refiner") == "corridorkey" and plr.get("prompt") == "fg_hint" and abs(float(plr.get("hint_quality", 0.0)) - 0.85) < 1e-6
           and plr.get("carry_hint") is False,
           "std=%s/%s/%.2f carry=%s | rough=%s/%s/%.2f carry=%s" % (pl.get("prompt"), pl.get("refiner"), float(pl.get("hint_quality", 0)), pl.get("carry_hint"), plr.get("prompt"), plr.get("refiner"), float(plr.get("hint_quality", 0)), plr.get("carry_hint")))
     t0 = time.time()
@@ -792,7 +792,7 @@ def test_keying_hints_and_range():
           and ck0.get("hint_from") == "foreground" and ck0.get("hint_frames") is True
           and ck0.get("carry_hint") is False
           and int(ho.get("protection_version", 0)) >= 2
-          and abs(float(ck0.get("hint_quality", 0.0)) - 0.60) < 1e-6
+          and abs(float(ck0.get("hint_quality", 0.0)) - 0.85) < 1e-6
           and "foreground hint frame" in vlog
           and "prompt: fg_hint" in vlog
           and "CorridorKey hint (ViTMatte)" not in vlog
